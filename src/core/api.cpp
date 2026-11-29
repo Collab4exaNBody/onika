@@ -421,7 +421,7 @@ namespace onika
       // ===============================================
 
 
-      // ============= CPU Core counting and thread pining =============
+      // ============= CPU Core counting and thread pinning =============
       int cpucount = 0;
       std::vector<int> cpu_ids;
 #     ifdef __APPLE__
@@ -431,7 +431,7 @@ namespace onika
         for (int i=0; i<cpucount; ++i) cpu_ids.push_back(i);
         if( configuration.pinethreads && allow_openmp_conf )
         {
-          lerr << "Thread pining is not supported on macOS, ignoring 'pinethreads' option" << std::endl;
+          lerr << "Thread pinning is not supported on macOS, ignoring 'pinethreads' option" << std::endl;
           configuration.pinethreads = false;
         }
       }
@@ -471,7 +471,7 @@ namespace onika
         }
         if( cpucount<num_threads && configuration.pinethreads && allow_openmp_conf )
         {
-          lerr << "Thread pining disabled because there are less cpu cores ("<<cpucount<<") than OpenMP threads ("<<num_threads<<")" << std::endl;
+          lerr << "Thread pinning disabled because there are less cpu cores ("<<cpucount<<") than OpenMP threads ("<<num_threads<<")" << std::endl;
           configuration.pinethreads = false;
         }
       }
