@@ -181,7 +181,11 @@ if(ONIKA_ENABLE_HIP)
     endif()
     list(APPEND CMAKE_MODULE_PATH "${ROCM_INSTALL_ROOT}/share/rocm/cmake")
     message(STATUS "CMAKE_MODULE_PATH=${CMAKE_MODULE_PATH}")
-    find_package(ROCM REQUIRED)
+    # ROCm >= 6.4 renamed the ROCM cmake package to ROCmCMakeBuildTools (find_package(ROCM) is deprecated)
+    find_package(ROCmCMakeBuildTools QUIET HINTS "${ROCM_INSTALL_ROOT}")
+    if(NOT ROCmCMakeBuildTools_FOUND)
+      find_package(ROCM REQUIRED)
+    endif()
     enable_language(HIP)
     file(REAL_PATH "${ROCM_INSTALL_ROOT}" XNB_ROCM_ROOT)
     string(REGEX MATCH "[0-9].[0-9].[0-9]" XNB_ROCM_VERSION "${XNB_ROCM_ROOT}")
@@ -199,13 +203,16 @@ if(ONIKA_ENABLE_HIP)
     set(ONIKA_GPU_INCLUDE_DIRS ${ROCM_INSTALL_ROOT}/include)
 
     # HIP specific compile options
-    set(ONIKA_HIP_COMPILE_FLAGS "-Werror=return-local-addr;-Werror=return-stack-address;-Werror=return-type" CACHE STRING "HIP extra flags")
+    # -Wno-pass-failed : host-side ONIKA_CU_BLOCK_SIMD_FOR loops carry '#pragma omp simd', clang warns for each
+    #                    one it cannot vectorize (indexed gathers), while GCC silently ignores the hint
+    set(ONIKA_HIP_COMPILE_FLAGS "-Werror=return-local-addr;-Werror=return-stack-address;-Werror=return-type;-Wno-pass-failed" CACHE STRING "HIP extra flags")
     message(STATUS "Onika uses HIP ${CMAKE_HIP_COMPILER_VERSION}")
 
     # for export to onika-config file
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "list(APPEND CMAKE_MODULE_PATH \"${ROCM_INSTALL_ROOT}/share/rocm/cmake\")\n")
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "set(CMAKE_HIP_ARCHITECTURES ${CMAKE_HIP_ARCHITECTURES})\n")
-    file(APPEND ${ONIKA_CMAKE_PACKAGE} "find_package(ROCM REQUIRED)\n")
+    file(APPEND ${ONIKA_CMAKE_PACKAGE} "find_package(ROCmCMakeBuildTools QUIET HINTS \"${ROCM_INSTALL_ROOT}\")\n")
+    file(APPEND ${ONIKA_CMAKE_PACKAGE} "if(NOT ROCmCMakeBuildTools_FOUND)\n  find_package(ROCM REQUIRED)\nendif()\n")
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "enable_language(HIP)\n")
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "set(ONIKA_HIP_COMPILE_FLAGS ${ONIKA_HIP_COMPILE_FLAGS})\n")
   endif()
@@ -529,7 +536,8 @@ file(APPEND ${ONIKA_CMAKE_PACKAGE} "set(ONIKA_LINKED_LIBRARIES ${ONIKA_LIBRARIES
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "add_library(onika SHARED IMPORTED GLOBAL)\n")
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "set_target_properties(onika PROPERTIES IMPORTED_CONFIGURATIONS Release)\n")
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "set_target_properties(onika PROPERTIES IMPORTED_LOCATION_RELEASE ${CMAKE_INSTALL_PREFIX}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}onika${CMAKE_SHARED_LIBRARY_SUFFIX})\n")
-file(APPEND ${ONIKA_CMAKE_PACKAGE} "target_compile_options(onika INTERFACE \${ONIKA_COMPILE_OPTIONS})\n")
+# HIP flags are exported too (as onika itself uses them, line above), so downstream HIP sources get the same -Werror/-W options
+file(APPEND ${ONIKA_CMAKE_PACKAGE} "target_compile_options(onika INTERFACE \${ONIKA_COMPILE_OPTIONS} \$<\$<COMPILE_LANGUAGE:HIP>:\${ONIKA_HIP_COMPILE_FLAGS}>)\n")
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "target_compile_features(onika INTERFACE \${ONIKA_COMPILE_FEATURES})\n")
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "target_compile_definitions(onika INTERFACE \${ONIKA_COMPILE_DEFINITIONS})\n")
 file(APPEND ${ONIKA_CMAKE_PACKAGE} "target_include_directories(onika INTERFACE \${ONIKA_INCLUDE_DIRS})\n")
