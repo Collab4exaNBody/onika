@@ -1,0 +1,52 @@
+name: CMake CPU (reusable)
+
+# Shared CPU build + tests, called by cmake_gcc.yml and cmake_clang.yml
+# (one workflow per compiler, so that each one gets its own README badge).
+on:
+  workflow_call:
+    inputs:
+      cc:
+        description: C compiler
+        type: string
+        required: true
+      cxx:
+        description: C++ compiler
+        type: string
+        required: true
+      packages:
+        description: extra apt packages the compiler needs (e.g. clang's OpenMP runtime)
+        type: string
+        default: ""
+
+env:
+  # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    # pinned (not ubuntu-latest) so that compiler versions only change on purpose
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+    - name: Install dependencies (yaml-cpp, lcov, MPI, compiler)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libyaml-cpp-dev lcov mpich ${{inputs.packages}}
+        ${{inputs.cxx}} --version
+
+    - name: Configure Onika
+      run: |
+        cmake -B ${{github.workspace}}/build \
+              -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} \
+              -DCMAKE_INSTALL_PREFIX=${{github.workspace}}/install \
+              -DCMAKE_C_COMPILER=${{inputs.cc}} \
+              -DCMAKE_CXX_COMPILER=${{inputs.cxx}}
+    - name: Build Onika
+      run: cmake --build ${{github.workspace}}/build --target install --config ${{env.BUILD_TYPE}} -j 8
+    - name: Run onika Tests
+      working-directory: ${{github.workspace}}/build
+      run: ctest -E "onika_test_omp_tasks_(5|6|7|8|9|10|11)$|(np[4-9](_|$)|np[0-9]{2,}(_|$))"

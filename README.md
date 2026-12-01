@@ -1,4 +1,5 @@
-[![CPU](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml/badge.svg?branch=main)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml)
+[![CPU GCC](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml/badge.svg?branch=main)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml)
+[![CPU Clang](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_clang.yml/badge.svg?branch=main)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_clang.yml)
 [![CUDA](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_cuda.yml/badge.svg?branch=main)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_cuda.yml)
 [![HIP](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_hip.yml/badge.svg?branch=main)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_hip.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
