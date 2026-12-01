@@ -88,7 +88,7 @@ namespace onika
 
 #   ifdef __HIP_DEVICE_COMPILE__
 #   define ONIKA_CU_GRID_CONSTANT       /**/
-#   define ONIKA_CU_WARP_SIZE           64 /* AMD CDNA wavefront */
+#   define ONIKA_CU_WARP_SIZE           64
 #   else
 #   define ONIKA_CU_GRID_CONSTANT       __grid_constant__
 #   define ONIKA_CU_WARP_SIZE           32

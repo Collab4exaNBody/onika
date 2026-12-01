@@ -41,8 +41,6 @@ template<class... AnyArgs> static inline constexpr int _fake_cuda_api_noop(AnyAr
 #include <roctracer/roctx.h>
 #define ONIKA_CU_PROF_RANGE_PUSH(s)                    roctxRangePush(s)
 #define ONIKA_CU_PROF_RANGE_POP()                      roctxRangePop()
-// hipProfilerStart/Stop are deprecated and only return hipErrorNotSupported (ROCm >= 6):
-// rocprof/rocprofv3 collection windows are driven by rocTX ranges instead.
 #define ONIKA_CU_PROF_START()                          (onikaSuccess)
 #define ONIKA_CU_PROF_STOP()                           (onikaSuccess)
 #define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             hipMemPrefetchAsync((const void*)(ptr),sz,0,st)
@@ -206,7 +204,6 @@ static inline constexpr int onikaErrorNotReady = 0;
 #    include <roctracer/roctx.h>
 #    define ONIKA_CU_PROF_RANGE_PUSH(s)      roctxRangePush(s)
 #    define ONIKA_CU_PROF_RANGE_POP()        roctxRangePop()
-     // hipProfilerStart/Stop are deprecated no-ops (hipErrorNotSupported) since ROCm 6
 #    define ONIKA_CU_PROF_START()            (onikaSuccess)
 #    define ONIKA_CU_PROF_STOP()             (onikaSuccess)
 #  else
