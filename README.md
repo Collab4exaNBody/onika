@@ -1,6 +1,7 @@
 [![CMake](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml/badge.svg)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_gcc.yml)
 [![CMake](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_cuda.yml/badge.svg)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_cuda.yml)
 [![CMake](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_hip.yml/badge.svg)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_hip.yml) 
+[![CMake](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_macos.yml/badge.svg)](https://github.com/Collab4exaNBody/onika/actions/workflows/cmake_macos.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 # Onika
@@ -16,6 +17,20 @@ Existing applications based on its building blocks include Molecular Dynamics, p
 It uses industry grade standards and widely adopted technologies such as CMake and C++20 for development and build, YAML for user input files, MPI and OpenMP for parallel programming, Cuda and HIP for GPU acceleration.
 
 The documentation is available here: https://collab4exanbody.github.io/doc_onika/
+
+## Quick start
+
+Onika needs CMake ≥ 3.26, a C++20 compiler with OpenMP, MPI and yaml-cpp:
+
+```bash
+cmake -S onika -B build-onika -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PWD/install-onika
+cmake --build build-onika -j 8 --target install
+./install-onika/bin/onikarun /dev/null    # check the installation
+```
+
+GPU (CUDA/HIP), macOS and Spack builds are described in the
+[installation guide](https://collab4exanbody.github.io/doc_onika/getting-started/installation.html).
+More build recipes for specific machines are in `doc/build-examples.txt`.
 
 ## Citation
 

@@ -17,14 +17,11 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-    - uses: actions/setup-node@v4
-    - name: Get Yaml cpp
-      run: sudo apt install libyaml-cpp-dev
-    - name: Install
-      run: sudo apt-get update && sudo apt-get install lcov
-    - name: Install MPI
-      run: sudo apt install mpich
-      
+    - name: Install dependencies (yaml-cpp, MPI)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libyaml-cpp-dev mpich
+
     - name: Configure Onika
       run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_INSTALL_PREFIX=${{github.workspace}}/install
     - name: Build Onika
@@ -39,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        python-version: ["3.10", "3.14"]
 
     steps:
     - uses: actions/checkout@v4

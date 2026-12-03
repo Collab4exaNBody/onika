@@ -46,19 +46,19 @@ namespace onika
       ONIKA_APP_CONFIG_Item( bool        , parallel , false      , "Allows all processes (not only rank 0) to output to log streams" );
       ONIKA_APP_CONFIG_Item( bool        , debug    , false      , "Enable debug stream" );
       ONIKA_APP_CONFIG_Item( std::string , log_file , ""         , "write logs to file instead of standard output stream" );
-      ONIKA_APP_CONFIG_Item( std::string , err_file , ""         , "write errors to file instead standard error stream");
+      ONIKA_APP_CONFIG_Item( std::string , err_file , ""         , "write errors to file instead of standard error stream");
       ONIKA_APP_CONFIG_Item( std::string , dbg_file , ""         , "write debug messages to file instead of standard output");
     ONIKA_APP_CONFIG_End();
 
     ONIKA_APP_CONFIG_Begin( trace                                  , "enables and configure execution traces");
       ONIKA_APP_CONFIG_Item( bool         , enable    , false      , "if true enables trace output with given parameters" );
-      ONIKA_APP_CONFIG_Item( std::string  , format    , "yaml"     , "available formats are 'vite' and 'dot'" );
-      ONIKA_APP_CONFIG_Item( std::string  , file      , "trace"         , "Enables VITE format trace output if non-empty. Value is file name to use" );
+      ONIKA_APP_CONFIG_Item( std::string  , format    , "yaml"     , "trace file format : 'yaml', 'vite' or 'dot'" );
+      ONIKA_APP_CONFIG_Item( std::string  , file      , "trace"         , "base name of the trace output file" );
       ONIKA_APP_CONFIG_Item( std::string  , color     , "operator" , "task coloring scheme : 'operator', 'duration' or 'tag'" );
       ONIKA_APP_CONFIG_Item( bool         , total     , false      , "outputs total time per task in a separate file" );
       ONIKA_APP_CONFIG_Item( bool         , idle      , true       , "outputs idle amount plot into a separate file" );
       ONIKA_APP_CONFIG_Item( std::string  , trigger   , ""         , "starts output after the first occurence of this event" );
-      ONIKA_APP_CONFIG_Item( IntVector    , trigger_interval,   {} , "filter trace betwwen two trigger markers with given indices" );
+      ONIKA_APP_CONFIG_Item( IntVector    , trigger_interval,   {} , "filter trace between two trigger markers with given indices" );
       ONIKA_APP_CONFIG_Item( long         , idle_resolution , 8192 , "sampling resolution for idle ratio plot" );
       ONIKA_APP_CONFIG_Item( long         , idle_smoothing  , 32   , "sampling smoothing for idle ratio plot" );
     ONIKA_APP_CONFIG_End();
@@ -66,13 +66,13 @@ namespace onika
     ONIKA_APP_CONFIG_Begin( profiling                                   , "enables and configure profiling and execution traces");
       ONIKA_APP_CONFIG_Item( bool         , resmem         , false      , "profile resident memory increase" );
       ONIKA_APP_CONFIG_Item( bool         , exectime       , false      , "Write execution time of each operator to standard output" );
-      ONIKA_APP_CONFIG_Item( bool         , summary        , false      , "Prints a summuray of execution times at end of simulation" );
+      ONIKA_APP_CONFIG_Item( bool         , summary        , false      , "Prints a summary of execution times at end of simulation" );
       ONIKA_APP_CONFIG_Item( StringVector , filter         , {}         , "if non empty, limits profiling to operators whose pathname matches one of the regex in list" );
       ONIKA_APP_CONFIG_Item( StringVector , gpu_filter     , {}         , "if non empty, GPU profiling tools will trace only operators whose pathname matches one of the regex in list" );
       ONIKA_APP_CONFIG_Struct( trace );
     ONIKA_APP_CONFIG_End();
 
-    ONIKA_APP_CONFIG_Begin( debug                                   , "debuggin and introspection features" );
+    ONIKA_APP_CONFIG_Begin( debug                                   , "debugging and introspection features" );
       ONIKA_APP_CONFIG_Item( bool         , plugins        , false  , "print loaded plugins");
       ONIKA_APP_CONFIG_Item( bool         , config         , false  , "print configuration block values");
       ONIKA_APP_CONFIG_Item( bool         , yaml           , false  , "print flattened (after include resolution) yaml config");
@@ -84,8 +84,8 @@ namespace onika
       ONIKA_APP_CONFIG_Item( bool         , graph_rsc      , false   , "output operator resource nodes");
       ONIKA_APP_CONFIG_Item( bool         , files          , false   , "print loaded input files");
       ONIKA_APP_CONFIG_Item( std::string  , rng            , ""      , "random number generator state dump file name");
-      ONIKA_APP_CONFIG_Item( StringVector , graph_filter   , {}      , "list of regular experessions to select operators to exclude from graph output");
-      ONIKA_APP_CONFIG_Item( StringVector , filter         , {}      , "list of regular expression to select operators taht have debug output enabled");
+      ONIKA_APP_CONFIG_Item( StringVector , graph_filter   , {}      , "list of regular expressions to select operators to exclude from graph output");
+      ONIKA_APP_CONFIG_Item( StringVector , filter         , {}      , "list of regular expressions to select operators that have debug output enabled");
       ONIKA_APP_CONFIG_Item( UInt64Vector , particle       , {}      , "particle id list for particles to debug");
       ONIKA_APP_CONFIG_Item( bool         , particle_nbh   , false   , "enable particle neighborhood debugging");
       ONIKA_APP_CONFIG_Item( bool         , particle_ghost , false   , "enable ghost particles debugging");
@@ -120,12 +120,12 @@ namespace onika
 
       ONIKA_APP_CONFIG_Item( bool          , nogpu               , false , "globally disables GPU usage, even if some are present, and prevent any call to Cuda or HIP libraries");
       ONIKA_APP_CONFIG_Item( bool          , mpimt               , true  , "enables MPI_THREAD_MULTIPLE feature if available");
-      ONIKA_APP_CONFIG_Item( bool          , pinethreads         , false , "try to pine OpenMP thread");
+      ONIKA_APP_CONFIG_Item( bool          , pinethreads         , false , "try to pin OpenMP threads to CPU cores");
       ONIKA_APP_CONFIG_Item( int           , threadrotate        , 0     , "rotate thread pinning (use OpenMP thread index + threadrotate modulus number of threads as a reference)");
       ONIKA_APP_CONFIG_Item( int           , omp_num_threads     , -1    , "number of OpenMP threads (-1 means default)");
       ONIKA_APP_CONFIG_Item( int           , omp_max_nesting     , -1    , "maximum nesting level for OpenMP nested parallelism");
       ONIKA_APP_CONFIG_Item( bool          , omp_nested          , false , "enables OpenMP nesting");
-      ONIKA_APP_CONFIG_Item( StringIntMap  , omp_max_threads_filter      , {}                             , "list of regular expressions matching paths of operators with forbidden access to the GPU" );
+      ONIKA_APP_CONFIG_Item( StringIntMap  , omp_max_threads_filter      , {}                             , "maximum number of OpenMP threads for operators whose path matches a regular expression (map regex -> number of threads)" );
 
       ONIKA_APP_CONFIG_Item( std::string   , plugin_dir          , onika::plugin_path_env() , "plugin search path");
       ONIKA_APP_CONFIG_Item( std::string   , plugin_db           , ""    , "plugin dictionary file");
