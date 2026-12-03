@@ -36,26 +36,30 @@ namespace onika
      * so if the original array fits into internal copy space, access from the kernel to the array
      * actually acces the internal array already copied during kernel launch phase rather than
      * triggering an eventual page default in managed memory.
+     *
+     * The span is passed to kernels by value, i.e. copied byte-wise : elements must be trivially copyable,
+     * and the span itself is trivially copyable and trivially destructible.
+     * T may be const qualified (InputArraySpan<const double> is the same as InputArraySpan<double>).
      */
     template<class T, size_t N=1>
     struct InputArraySpan
     {
-      static_assert( std::is_trivially_copyable_v<T> || std::is_copy_constructible_v<T> );
-      
-      using value_type = T;
+      using value_type = std::remove_const_t<T>;
+      static_assert( std::is_trivially_copyable_v<value_type> , "InputArraySpan elements must be trivially copyable (the span is copied byte-wise into GPU kernels)" );
+
       static inline constexpr size_t InternalArraySize = N;
-      
+
       const value_type * m_data_pointer = nullptr;
       size_t m_size = 0;
       UnitializedArrayPlaceHolder<value_type,InternalArraySize> m_internal_copy;
-      
+
       InputArraySpan() = default;
       InputArraySpan(const InputArraySpan&) = default;
       InputArraySpan(InputArraySpan&&) = default;
 
       InputArraySpan& operator = (InputArraySpan&&) = default;
       InputArraySpan& operator = (const InputArraySpan&) = default;
-      
+
       template< std::ranges::contiguous_range R >
       ONIKA_HOST_DEVICE_FUNC inline explicit InputArraySpan(const R& r)
       {
@@ -64,9 +68,7 @@ namespace onika
         if( m_size <= InternalArraySize )
         {
           m_data_pointer = nullptr;
-          auto * dst = m_internal_copy.get_array();
-               if constexpr ( std::is_trivially_copyable_v<value_type>    ) memcpy( dst , src , sizeof(value_type) * m_size ) ;
-          else if constexpr ( std::is_copy_constructible_v<value_type>    ) for(size_t i=0;i<m_size;i++) new (dst+i) value_type ( src[i] );
+          memcpy( m_internal_copy.get_array() , src , sizeof(value_type) * m_size );
         }
         else
         {
@@ -74,24 +76,15 @@ namespace onika
         }
       }
 
+      // elements are trivially copyable, nothing to destroy : resetting only empties the span
       ONIKA_HOST_DEVICE_FUNC inline void reset()
       {
-        if( m_size > 0 && m_size <= InternalArraySize )
-        {
-          for(size_t i=0;i<m_size;i++) m_internal_copy[i] . ~ value_type ();
-          m_size = 0;
-        }
+        m_data_pointer = nullptr;
+        m_size = 0;
       }
-      
-      ONIKA_HOST_DEVICE_FUNC inline ~InputArraySpan()
-      {
-        reset();
-      }
-      
-      ONIKA_HOST_DEVICE_FUNC inline       value_type * data()       { return ( m_size <= InternalArraySize ) ? m_internal_copy.get_array() : m_data_pointer; }
-      ONIKA_HOST_DEVICE_FUNC inline const value_type * data() const { return ( m_size <= InternalArraySize ) ? m_internal_copy.get_array() : m_data_pointer; }
 
-      ONIKA_HOST_DEVICE_FUNC inline       value_type& operator [] (size_t i)       { return data()[i]; }
+      // read only span : no non-const accessors, m_data_pointer points to const data
+      ONIKA_HOST_DEVICE_FUNC inline const value_type * data() const { return ( m_size <= InternalArraySize ) ? m_internal_copy.get_array() : m_data_pointer; }
       ONIKA_HOST_DEVICE_FUNC inline const value_type& operator [] (size_t i) const { return data()[i]; }
       
       ONIKA_HOST_DEVICE_FUNC inline size_t size() const { return m_size; }
@@ -99,6 +92,8 @@ namespace onika
       ONIKA_HOST_DEVICE_FUNC inline auto begin() const { return data(); }
       ONIKA_HOST_DEVICE_FUNC inline auto end() const { return data() + m_size; }
     };
+
+    static_assert( std::is_trivially_copyable_v< InputArraySpan<double,4> > && std::is_trivially_destructible_v< InputArraySpan<double,4> > );
 
     template< std::ranges::contiguous_range T , size_t N=1>
     inline InputArraySpan< typename T::value_type , N > make_input_array_span( const T& r , std::integral_constant<size_t,N> = {} )

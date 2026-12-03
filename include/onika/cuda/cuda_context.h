@@ -41,8 +41,8 @@ template<class... AnyArgs> static inline constexpr int _fake_cuda_api_noop(AnyAr
 #include <roctracer/roctx.h>
 #define ONIKA_CU_PROF_RANGE_PUSH(s)                    roctxRangePush(s)
 #define ONIKA_CU_PROF_RANGE_POP()                      roctxRangePop()
-#define ONIKA_CU_PROF_START()                          hipProfilerStart()
-#define ONIKA_CU_PROF_STOP()                           hipProfilerStop()
+#define ONIKA_CU_PROF_START()                          (onikaSuccess)
+#define ONIKA_CU_PROF_STOP()                           (onikaSuccess)
 #define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             hipMemPrefetchAsync((const void*)(ptr),sz,0,st)
 #define ONIKA_CU_CREATE_STREAM_NON_BLOCKING(streamref) hipStreamCreateWithFlags( & streamref, hipStreamNonBlocking )
 #define ONIKA_CU_STREAM_ADD_CALLBACK(stream,cb,udata)  hipStreamAddCallback(stream,cb,udata,0u)
@@ -204,8 +204,8 @@ static inline constexpr int onikaErrorNotReady = 0;
 #    include <roctracer/roctx.h>
 #    define ONIKA_CU_PROF_RANGE_PUSH(s)      roctxRangePush(s)
 #    define ONIKA_CU_PROF_RANGE_POP()        roctxRangePop()
-#    define ONIKA_CU_PROF_START()            hipProfilerStart()
-#    define ONIKA_CU_PROF_STOP()             hipProfilerStop()
+#    define ONIKA_CU_PROF_START()            (onikaSuccess)
+#    define ONIKA_CU_PROF_STOP()             (onikaSuccess)
 #  else
 #    error No external profiler defined
 #  endif

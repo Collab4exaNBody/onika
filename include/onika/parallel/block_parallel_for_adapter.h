@@ -19,6 +19,7 @@ under the License.
 #pragma once
 
 #include <onika/parallel/block_parallel_for_functor.h>
+#include <onika/cuda/cuda_error.h>
 #include <onika/parallel/parallel_execution_stream.h>
 #include <onika/parallel/parallel_execution_debug.h>
 #include <omp.h>
@@ -486,7 +487,8 @@ namespace onika
           cb_info = new(pec->m_host_scratch.alloc_functor_data(sizeof(ExecOpenMPTaskCallbackInfo))) ExecOpenMPTaskCallbackInfo{};
           cb_info->m_task_start = ( ONIKA_CU_STREAM_QUERY( pes->m_cu_stream ) == onikaSuccess );
           cb_info->m_task_done = false;
-          ONIKA_CU_STREAM_HOST_FUNC( pes->m_cu_stream , execute_omp_inner_taskloop_cb , cb_info );
+          // a failed launch would leave the OpenMP task below waiting forever for m_task_start
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_STREAM_HOST_FUNC( pes->m_cu_stream , execute_omp_inner_taskloop_cb , cb_info ) );
         }
 
         // if OpenMP only, parallel operation serialization feature is emulated
