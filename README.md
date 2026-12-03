@@ -19,6 +19,20 @@ It uses industry grade standards and widely adopted technologies such as CMake a
 
 The documentation is available here: https://collab4exanbody.github.io/doc_onika/
 
+## Quick start
+
+Onika needs CMake ≥ 3.26, a C++20 compiler with OpenMP, MPI and yaml-cpp:
+
+```bash
+cmake -S onika -B build-onika -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PWD/install-onika
+cmake --build build-onika -j 8 --target install
+./install-onika/bin/onikarun /dev/null    # check the installation
+```
+
+GPU (CUDA/HIP), macOS and Spack builds are described in the
+[installation guide](https://collab4exanbody.github.io/doc_onika/getting-started/installation.html).
+More build recipes for specific machines are in `doc/build-examples.txt`.
+
 ## Citation
 
 To cite `onika`, please use:

@@ -189,6 +189,25 @@ cmake -DCMAKE_BUILD_TYPE=Release \
   ${ONIKA_SRC_DIR}
 
 
+#
+# macOS (Apple Silicon) X Homebrew LLVM clang X Open MPI (CPU only)
+# Apple clang has no OpenMP: use Homebrew LLVM (or Homebrew GCC, e.g. gcc-16/g++-16)
+# brew install cmake ninja llvm open-mpi yaml-cpp
+#
+ONIKA_INSTALL_DIR=${HOME}/local/onika
+ONIKA_SRC_DIR=${HOME}/dev/onika
+BREW=`brew --prefix`
+export OMPI_CC=${BREW}/opt/llvm/bin/clang
+export OMPI_CXX=${BREW}/opt/llvm/bin/clang++
+cmake -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=${ONIKA_INSTALL_DIR} \
+  -DCMAKE_C_COMPILER=${OMPI_CC} \
+  -DCMAKE_CXX_COMPILER=${OMPI_CXX} \
+  -DMPI_C_COMPILER=${BREW}/bin/mpicc \
+  -DMPI_CXX_COMPILER=${BREW}/bin/mpicxx \
+  -Dyaml-cpp_DIR=${BREW}/opt/yaml-cpp/lib/cmake/yaml-cpp \
+  ${ONIKA_SRC_DIR}
+
 # common build and cleanup
 make -j4 install
 
