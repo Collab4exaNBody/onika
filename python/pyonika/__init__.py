@@ -33,7 +33,7 @@ from ._core import (  # noqa: F401
     _slot_extractor_api,
     _register_slot_extractor_fn,
 )
-from ._paths import ONIKA_INSTALL_DIR
+from ._paths import ONIKA_INSTALL_DIR, __version__
 from .env import setup_env
 from .mpi import ensure_mpi_initialized, install_abort_on_exception
 from .output import capture_output
@@ -44,7 +44,7 @@ __all__ = [
     "build_simulation_graph", "slot_as_array",
     "ApplicationContext", "OperatorNode", "OperatorSlotBase", "OnikaError",
     "ONIKA_INSTALL_DIR", "setup_env", "ensure_mpi_initialized", "capture_output",
-    "describe_operator", "command_line", "run_file",
+    "describe_operator", "command_line", "run_file", "__version__",
 ]
 
 setup_env([ONIKA_INSTALL_DIR])
