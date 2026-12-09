@@ -21,6 +21,16 @@ def ctx(tmp_path, monkeypatch):
     pyonika.end(c)
 
 
+def test_version():
+    # same as the onika CMake project version (also the package metadata version)
+    from importlib.metadata import PackageNotFoundError, version
+    assert pyonika.__version__.count(".") == 2
+    try:
+        assert version("pyonika") == pyonika.__version__
+    except PackageNotFoundError:
+        pass  # used from the build tree, not installed as a distribution
+
+
 def test_describe_operator(ctx):
     d = pyonika.describe_operator("unit_system")
     assert d["name"] == "unit_system"
