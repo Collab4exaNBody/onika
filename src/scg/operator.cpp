@@ -614,20 +614,22 @@ namespace onika { namespace scg
   void OperatorNode::register_in_slot( const std::string& name, OperatorSlotBase* s )
   {
     assert( ! compiled() );
-    assert( in_slot_idx(name) == -1 );
-    assert( in_slot_idx(s) == -1 );
-    assert( m_in_slot_count < MAX_SLOT_COUNT );
-    m_in_slot_storage[ m_in_slot_count ++ ] = { name , s };
+    if( in_slot_idx(name) != -1 || in_slot_idx(s) != -1 )
+    {
+      fatal_error() << "operator " << pathname() << " : input slot '" << name << "' registered twice" << std::endl;
+    }
+    m_in_slot_storage.push_back( { name , s } );
     m_slots.insert(s);
   }
 
   void OperatorNode::register_out_slot( const std::string& name, OperatorSlotBase* s )
   {
     assert( ! compiled() );
-    assert( out_slot_idx(name) == -1 );      
-    assert( out_slot_idx(s) == -1 );
-    assert( m_out_slot_count < MAX_SLOT_COUNT );
-    m_out_slot_storage[ m_out_slot_count ++ ] = { name , s };
+    if( out_slot_idx(name) != -1 || out_slot_idx(s) != -1 )
+    {
+      fatal_error() << "operator " << pathname() << " : output slot '" << name << "' registered twice" << std::endl;
+    }
+    m_out_slot_storage.push_back( { name , s } );
     m_slots.insert(s);
   }
 
