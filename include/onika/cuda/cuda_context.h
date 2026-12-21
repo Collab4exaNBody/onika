@@ -53,6 +53,8 @@ template<class... AnyArgs> static inline constexpr int _fake_cuda_api_noop(AnyAr
 #define ONIKA_CU_MALLOC(devPtrPtr,N)                   hipMalloc(devPtrPtr,N)
 #define ONIKA_CU_MALLOC_MANAGED(devPtrPtr,N)           hipMallocManaged(devPtrPtr,N)
 #define ONIKA_CU_FREE(devPtr)                          hipFree(devPtr)
+#define ONIKA_CU_MALLOC_HOST(hostPtrPtr,N)             hipHostMalloc(hostPtrPtr,N,hipHostMallocDefault)
+#define ONIKA_CU_FREE_HOST(hostPtr)                    hipHostFree(hostPtr)
 #define ONIKA_CU_CREATE_EVENT(EVT)                     hipEventCreate(&EVT)
 #define ONIKA_CU_DESTROY_EVENT(EVT)                    hipEventDestroy(EVT)
 #define ONIKA_CU_STREAM_EVENT(EVT,STREAM)              hipEventRecord(EVT,STREAM)
@@ -123,6 +125,8 @@ static inline constexpr auto onikaDevAttrPageableMemoryAccess = hipDeviceAttribu
 #define ONIKA_CU_MALLOC(devPtrPtr,N)                   cudaMalloc(devPtrPtr,N)
 #define ONIKA_CU_MALLOC_MANAGED(devPtrPtr,N)           cudaMallocManaged(devPtrPtr,N)
 #define ONIKA_CU_FREE(devPtr)                          cudaFree(devPtr)
+#define ONIKA_CU_MALLOC_HOST(hostPtrPtr,N)             cudaMallocHost(hostPtrPtr,N)
+#define ONIKA_CU_FREE_HOST(hostPtr)                    cudaFreeHost(hostPtr)
 #define ONIKA_CU_CREATE_EVENT(EVT)                     cudaEventCreate(&EVT)
 #define ONIKA_CU_DESTROY_EVENT(EVT)                    cudaEventDestroy(EVT)
 #define ONIKA_CU_STREAM_EVENT(EVT,STREAM)              cudaEventRecord(EVT,STREAM)
@@ -239,6 +243,8 @@ static inline constexpr int onikaErrorNotReady = 0;
 #define ONIKA_CU_MALLOC(devPtrPtr,N)         _fake_cuda_api_noop(*(void**)devPtrPtr=malloc(N))
 #define ONIKA_CU_MALLOC_MANAGED(devPtrPtr,N) _fake_cuda_api_noop(*(void**)devPtrPtr=malloc(N))
 #define ONIKA_CU_FREE(devPtr)                _fake_cuda_api_noop( (free(devPtr),0) )
+#define ONIKA_CU_MALLOC_HOST(hostPtrPtr,N)   _fake_cuda_api_noop(*(void**)hostPtrPtr=malloc(N))
+#define ONIKA_CU_FREE_HOST(hostPtr)          _fake_cuda_api_noop( (free(hostPtr),0) )
 #define ONIKA_CU_NAME_STR                    "vgpu"
 #endif // ONIKA_CUDA_VERSION
 
