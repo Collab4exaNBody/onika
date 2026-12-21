@@ -35,8 +35,9 @@ namespace memory
   */
   enum class HostAllocationPolicy
   {
-    MALLOC    = 0 ,
-    CUDA_HOST = 1
+    MALLOC       = 0 ,
+    CUDA_HOST    = 1 ,
+    UNIFIED_HOST = 2   // GPU-addressable memory from posix_memalign: unified-memory APUs only (see set_unified_memory)
   };
 
 # ifdef ONIKA_CUDA_VERSION
@@ -77,7 +78,7 @@ namespace memory
   };
 
   /*
-    Configurable host allocator, either based on malloc or cudaMallocManaged
+    Configurable host allocator, based on malloc, cudaMallocManaged, or malloc for unified-memory GPUs
   */
   struct GenericHostAllocator
   {
@@ -97,6 +98,16 @@ namespace memory
     void set_gpu_addressable_allocation(bool yn );
     
     HostAllocationPolicy m_alloc_policy = HostAllocationPolicy::MALLOC;
+
+    // Unified memory (opt-in, configuration.onika.unified_memory or ONIKA_UNIFIED_MEMORY=1): GPU-addressable allocations
+    // (CUDA_HOST policy) are made with posix_memalign instead of cudaMallocManaged / hipMallocManaged and tagged
+    // UNIFIED_HOST. Only for GPUs that share the host memory and access pageable memory (APU such as AMD MI300A, with
+    // HSA_XNACK=1): the GPU reads and writes that memory directly, and MPI sees host memory (Cray MPICH's GTL fails on
+    // managed pointers within a node). Each allocation records its own type, so memory allocated before the switch is
+    // still freed the right way.
+    static bool s_unified_memory;
+    static bool unified_memory();
+    static void set_unified_memory(bool yn);
 
 #   ifdef ONIKA_CUDA_VERSION
     static bool s_enable_cuda;

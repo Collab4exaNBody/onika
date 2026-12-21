@@ -45,6 +45,10 @@ namespace onika
     }
 #   endif
 
+    bool GenericHostAllocator::s_unified_memory = false;
+    bool GenericHostAllocator::unified_memory() { return s_unified_memory; }
+    void GenericHostAllocator::set_unified_memory(bool yn) { s_unified_memory = yn; }
+
     bool GenericHostAllocator::s_enable_debug_log = false;
     void GenericHostAllocator::set_debug_log(bool b) { s_enable_debug_log = b; }
 
@@ -55,12 +59,15 @@ namespace onika
     
     HostAllocationPolicy GenericHostAllocator::get_policy() const
     {
-      return cuda_enabled() ? m_alloc_policy : HostAllocationPolicy::MALLOC;
+      if( ! cuda_enabled() ) return HostAllocationPolicy::MALLOC;
+      if( m_alloc_policy == HostAllocationPolicy::CUDA_HOST && s_unified_memory ) return HostAllocationPolicy::UNIFIED_HOST;
+      return m_alloc_policy;
     }
 
     bool GenericHostAllocator::allocates_gpu_addressable() const
     {
-      return get_policy() == HostAllocationPolicy::CUDA_HOST;
+      const auto pol = get_policy();
+      return pol == HostAllocationPolicy::CUDA_HOST || pol == HostAllocationPolicy::UNIFIED_HOST;
     }
     
     void GenericHostAllocator::set_gpu_addressable_allocation(bool yn )
@@ -84,7 +91,8 @@ namespace onika
       auto mem_type = info.mem_type();
       unsigned int a = info.alignment();
       unsigned int a2=1; while(a2<a) a2*=2;
-      bool flags_ok = ( mem_type==HostAllocationPolicy::CUDA_HOST || mem_type==HostAllocationPolicy::MALLOC ) && (a2==a) ;
+      bool flags_ok = ( mem_type==HostAllocationPolicy::CUDA_HOST || mem_type==HostAllocationPolicy::MALLOC
+                     || mem_type==HostAllocationPolicy::UNIFIED_HOST ) && (a2==a) ;
       if( ! flags_ok )
       {
         std::cerr<<"GenericHostAllocator: memory chunk corrupted\n"<<std::flush;
@@ -98,7 +106,7 @@ namespace onika
     {
       if( ptr == nullptr ) { return true; }
       auto mem_type = memory_info(ptr,s).mem_type();
-      return (mem_type  == HostAllocationPolicy::CUDA_HOST );
+      return ( mem_type == HostAllocationPolicy::CUDA_HOST || mem_type == HostAllocationPolicy::UNIFIED_HOST );
     }
 
     void GenericHostAllocator::deallocate( void* ptr , size_t s ) const
@@ -116,6 +124,10 @@ namespace onika
       {
         case HostAllocationPolicy::MALLOC :
           if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"MALLOC: free "<<info.size()<<" bytes @"<<info.base_ptr()<<" align="<<info.alignment()<<std::endl; }
+          free(info.alloc_base);
+          break;
+        case HostAllocationPolicy::UNIFIED_HOST :
+          if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"UNIFIED: free "<<info.size()<<" bytes @"<<info.base_ptr()<<" align="<<info.alignment()<<std::endl; }
           free(info.alloc_base);
           break;
         case HostAllocationPolicy::CUDA_HOST :
@@ -141,11 +153,12 @@ namespace onika
       switch( alloc_pol )
       {
         case HostAllocationPolicy::MALLOC :
+        case HostAllocationPolicy::UNIFIED_HOST : // GPU-addressable on unified-memory GPUs only, see set_unified_memory
         {
           a = std::max( a , sizeof(void*) ); // this is required by posix_memalign.
           int r = posix_memalign( &ptr, a, s + add_info_size );
           if( r != 0 ) { std::cerr<<"Allocation failed. aborting.\n"; std::abort(); }
-          if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"MALLOC: alloc "<<s + add_info_size<<" ("<<s<<"+"<<add_info_size<<") bytes @"<<ptr<< " , align="<<a<<std::endl; }
+          if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<(alloc_pol==HostAllocationPolicy::MALLOC?"MALLOC":"UNIFIED")<<": alloc "<<s + add_info_size<<" ("<<s<<"+"<<add_info_size<<") bytes @"<<ptr<< " , align="<<a<<std::endl; }
         }
         break;
 
