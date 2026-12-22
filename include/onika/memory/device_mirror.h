@@ -51,7 +51,10 @@ namespace memory
     ONIKA_HIP_DEVICE_MIRROR=0 disables the mirror : CUDA_HOST_MIRROR is never selected, the state never leaves
       HOST_NEWER and device_acquire() always returns false.
     ONIKA_HIP_DEVICE_MIRROR_CHECK=1 : each time the state leaves SYNCED, compares the two sides and aborts if they
-      differ ; each time one side becomes stale, fills it with a NaN pattern.
+      differ ; each time one side becomes stale, fills it with a NaN pattern. While the device side is the only valid
+      one, the host pages of the mirrored blocks are also made inaccessible (mprotect) : host code that touches them
+      without host_read() / host_write() stops on a SIGSEGV reported with the address and a backtrace.
+      ONIKA_HIP_DEVICE_MIRROR_GUARD=0 keeps the checks without this page protection.
     ONIKA_HIP_DEVICE_MIRROR_STATS=1 (or ONIKA_HIP_DEVICE_MIRROR_VERBOSE=1) : prints the number, volume and time of the copies at exit.
     ONIKA_HIP_DEVICE_MIRROR_TRACE=N : prints a backtrace for N copies, after skipping ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP.
   */

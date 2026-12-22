@@ -38,6 +38,10 @@ under the License.
 #include <chrono>
 #include <execinfo.h>
 #include <unistd.h>
+#include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <sys/mman.h>
 #endif
 
 namespace onika
@@ -271,6 +275,8 @@ namespace onika
         bool check = false;
         bool stats = false;
         bool exiting = false;
+        bool guard = false;
+        size_t n_guard = 0 , guard_pages = 0;
         size_t trace = 0;
         size_t trace_skip = 0;
         size_t n_upload = 0 , n_download = 0 , n_check = 0;
@@ -294,6 +300,7 @@ namespace onika
             const bool opt_out = ( e != nullptr && e[0] == '0' );
             g->enabled = ( hip_managed_placement() == HipManagedPlacement::POOL ) && ! opt_out;
             g->check = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_CHECK");
+            { const char* ge = std::getenv("ONIKA_HIP_DEVICE_MIRROR_GUARD"); g->guard = g->check && ! ( ge != nullptr && ge[0] == '0' ); }
             g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS") || env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_VERBOSE");
             g->trace = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE",0);
             g->trace_skip = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP",0);
@@ -325,6 +332,94 @@ namespace onika
         return false;
       }
 
+      /*
+        Host access guard (check mode). While the device side is the only valid one, the host pages of the mirrored
+        blocks are made inaccessible : host code that reads or writes them without going through host_read() /
+        host_write() (a pointer kept across a kernel, an accessor that is not hooked) gets a SIGSEGV, reported here
+        with the faulting address and a backtrace, instead of silently using stale data or losing its update at the
+        next download. Access is restored before anything is copied back.
+      */
+      struct MirrorGuardRange { uint8_t* base; size_t size; };
+      constexpr size_t MIRROR_GUARD_MAX_RANGES = 4096;
+      MirrorGuardRange g_mirror_guard_ranges[MIRROR_GUARD_MAX_RANGES];
+      std::atomic<size_t> g_mirror_guard_count { 0 };
+      struct sigaction g_mirror_guard_previous;
+
+      void mirror_guard_handler(int sig, siginfo_t* info, void*)
+      {
+        const uint8_t* a = reinterpret_cast<const uint8_t*>( info->si_addr );
+        const size_t n = g_mirror_guard_count.load();
+        for(size_t i=0;i<n;i++)
+        {
+          const MirrorGuardRange & r = g_mirror_guard_ranges[i];
+          if( a >= r.base && a < r.base + r.size )
+          {
+            char head[256];
+            const int len = std::snprintf( head , sizeof(head) , "==== onika device mirror guard [pid %d] : host access to mirrored memory at %p (block #%zu, offset %zu) while the device side is newer : missing host_read() / host_write()\n"
+                                         , int(getpid()) , (const void*) a , i , size_t( a - r.base ) );
+            if( len > 0 ) { [[maybe_unused]] auto w = write( 2 , head , size_t(len) ); }
+            void* frames[48];
+            const int nf = backtrace( frames , 48 );
+            backtrace_symbols_fd( frames , nf , 2 );
+            std::signal( SIGABRT , SIG_DFL );
+            std::abort();
+          }
+        }
+        // not a guarded page : give the fault back to whoever handled it before (the faulting access is replayed)
+        sigaction( sig , & g_mirror_guard_previous , nullptr );
+      }
+
+      // mutex held, host side just became stale
+      inline void mirror_guard_protect(DeviceMirrorGlobals & g)
+      {
+        if( ! g.guard ) return;
+        struct sigaction sa; std::memset( &sa , 0 , sizeof(sa) );
+        sa.sa_sigaction = mirror_guard_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset( & sa.sa_mask );
+        struct sigaction old; std::memset( &old , 0 , sizeof(old) );
+        sigaction( SIGSEGV , &sa , &old );
+        if( ! ( ( old.sa_flags & SA_SIGINFO ) && old.sa_sigaction == mirror_guard_handler ) ) g_mirror_guard_previous = old;
+        const size_t page = static_cast<size_t>( sysconf(_SC_PAGESIZE) );
+        size_t n = 0 , pages = 0;
+        hip_mirror_pool().for_each_range( [&](uint8_t* host, size_t used, size_t, uint8_t* & dev)
+          {
+            if( dev == nullptr || used == 0 || ! g.guard ) return;
+            // whole pages inside the block only
+            const size_t h = static_cast<size_t>( host - (uint8_t*)nullptr );
+            const size_t b = ( ( h + page - 1 ) / page ) * page;
+            const size_t e = ( ( h + used ) / page ) * page;
+            if( e <= b ) return;
+            if( n >= MIRROR_GUARD_MAX_RANGES ) return;
+            g_mirror_guard_ranges[n] = MirrorGuardRange{ host + ( b - h ) , e - b };
+            g_mirror_guard_count.store( n + 1 );
+            if( mprotect( host + ( b - h ) , e - b , PROT_NONE ) != 0 )
+            {
+              std::cerr << "onika device mirror guard : mprotect(" << (void*)( host + ( b - h ) ) << "," << ( e - b ) << ",PROT_NONE) failed : " << std::strerror(errno) << " : guard disabled" << std::endl;
+              g.guard = false;
+            }
+            ++ n; pages += ( e - b ) / page;
+          } );
+        ++ g.n_guard;
+        g.guard_pages = std::max( g.guard_pages , pages );
+      }
+
+      // mutex held, to be called before the host side is written or read by the mirror itself
+      inline void mirror_guard_unprotect(DeviceMirrorGlobals &)
+      {
+        const size_t n = g_mirror_guard_count.load();
+        for(size_t i=0;i<n;i++)
+        {
+          const MirrorGuardRange & r = g_mirror_guard_ranges[i];
+          if( mprotect( r.base , r.size , PROT_READ | PROT_WRITE ) != 0 )
+          {
+            std::cerr << "onika device mirror guard : mprotect(" << (void*) r.base << "," << r.size << ",PROT_READ|PROT_WRITE) failed : " << std::strerror(errno) << std::endl;
+            std::abort();
+          }
+        }
+        g_mirror_guard_count.store( 0 );
+      }
+
       // host -> device, all blocks. mutex held.
       inline void mirror_upload(DeviceMirrorGlobals & g, int from_state)
       {
@@ -351,6 +446,7 @@ namespace onika
       // device -> host, all blocks. mutex held.
       inline void mirror_download(DeviceMirrorGlobals & g, int from_state)
       {
+        mirror_guard_unprotect( g );
         mirror_trace( g , "download" , from_state );
         const double t0 = mirror_now();
         if( ! mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" ) ) return;
@@ -419,6 +515,11 @@ namespace onika
           std::snprintf( line , sizeof(line) , "onika device mirror [pid %d] : %zu uploads %.1f MB %.1f ms , %zu downloads %.1f MB %.1f ms , %zu checks\n"
                        , int(getpid()) , g.n_upload , g.bytes_upload/1048576.0 , g.t_upload*1e3 , g.n_download , g.bytes_download/1048576.0 , g.t_download*1e3 , g.n_check );
           std::cerr << line << std::flush;
+          if( g.n_guard > 0 || g.check )
+          {
+            std::snprintf( line , sizeof(line) , "onika device mirror guard [pid %d] : %s , host side made inaccessible %zu times , up to %zu pages\n" , int(getpid()) , g.guard ? "on" : "off" , g.n_guard , g.guard_pages );
+            std::cerr << line << std::flush;
+          }
         }
       }
     }
@@ -484,6 +585,7 @@ namespace onika
       if( write && s != DEVICE_NEWER )
       {
         if( g.check ) mirror_poison( g , false );
+        mirror_guard_protect( g );
         s_state.store( DEVICE_NEWER , std::memory_order_release );
       }
       else if( s == HOST_NEWER )
