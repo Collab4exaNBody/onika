@@ -43,6 +43,7 @@ under the License.
 #include <cerrno>
 #include <csignal>
 #include <sys/mman.h>
+#include <thread>
 #endif
 
 namespace onika
@@ -111,6 +112,11 @@ namespace onika
         if( host_preferred ) { (void) hipMemAdvise( ptr, sz, hipMemAdviseSetPreferredLocation, hipCpuDeviceId ); }
       }
 
+      inline double mirror_now()
+      {
+        return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+      }
+
       struct HipManagedPool
       {
         // Pooled blocks start on a page and span whole pages, as blocks obtained from hipMallocManaged do : two blocks
@@ -148,6 +154,11 @@ namespace onika
         size_t m_first_arena = 0;                                    // mirrored pool : size of the first arena, the next ones double up to m_arena_size
         bool m_live_only = false;                                    // mirrored pool : copy live chunks only, release the device side of dead arenas
         size_t m_test_whole_uploads = 0;                             // test hook, see begin_upload
+        size_t m_prefault = 0;                                       // mirrored pool : threads that touch the pages of a new arena, 0 = none
+        bool m_hugepage = false;                                     // mirrored pool : madvise(MADV_HUGEPAGE) on new arenas
+        bool m_arena_mmap = false;                                   // mirrored pool : arenas are anonymous mappings, not managed memory
+        double m_t_arena = 0.0 , m_t_prefault = 0.0;                 // time spent in the creation of arenas, pre-fault included
+        int m_hugepage_errors = 0;
         bool m_whole_now = false;
 
         HipManagedPool(bool mirror = false) : m_mirror(mirror)
@@ -168,6 +179,10 @@ namespace onika
             // ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY=0 gives back copies of the whole used part of every arena
             { const char* lo = std::getenv("ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY"); m_live_only = ! ( lo != nullptr && lo[0] == '0' ); }
             m_test_whole_uploads = env_size("ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS",0);
+            // experiments on the cost of the first touch of the host pages of an arena, all off by default
+            m_prefault = std::min( env_size("ONIKA_HIP_DEVICE_MIRROR_PREFAULT",0) , size_t(64) );
+            m_hugepage = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE");
+            { const char* am = std::getenv("ONIKA_HIP_DEVICE_MIRROR_ARENA"); m_arena_mmap = ( am != nullptr && std::strcmp(am,"mmap") == 0 ); }
           }
         }
 
@@ -296,14 +311,58 @@ namespace onika
             arena_size = std::min( arena_size , m_arena_size );
           }
           void* base = nullptr;
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
-          if( base == nullptr ) return nullptr;
-          if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
+          const double t_arena0 = mirror_now();
+          static constexpr size_t HUGE = size_t(2) << 20;
+          if( m_mirror && m_arena_mmap )
           {
-            std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
-            std::abort();
+            // anonymous mapping aligned on 2 MB. Kernels reach it through its device counterpart, or in place
+            // (HSA_XNACK=1) when the mirror cannot be used.
+            const size_t len = arena_size + HUGE;
+            void* m = mmap( nullptr , len , PROT_READ | PROT_WRITE , MAP_PRIVATE | MAP_ANONYMOUS , -1 , 0 );
+            if( m == MAP_FAILED ) return nullptr;
+            uint8_t* mb = reinterpret_cast<uint8_t*>( m );
+            const size_t head = ( HUGE - ( size_t( mb - (uint8_t*)nullptr ) % HUGE ) ) % HUGE;
+            if( head > 0 ) munmap( mb , head );
+            if( len - head - arena_size > 0 ) munmap( mb + head + arena_size , len - head - arena_size );
+            base = mb + head;
           }
-          hip_managed_advise( base , arena_size , true );
+          else
+          {
+            ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
+            if( base == nullptr ) return nullptr;
+            if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
+            {
+              std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
+              std::abort();
+            }
+            hip_managed_advise( base , arena_size , true );
+          }
+          if( m_mirror && m_hugepage )
+          {
+            uint8_t* b = reinterpret_cast<uint8_t*>( base );
+            const size_t head = ( HUGE - ( size_t( b - (uint8_t*)nullptr ) % HUGE ) ) % HUGE;
+            if( arena_size >= head + HUGE )
+            {
+              if( madvise( b + head , ( ( arena_size - head ) / HUGE ) * HUGE , MADV_HUGEPAGE ) != 0 ) ++ m_hugepage_errors;
+            }
+          }
+          if( m_mirror && m_prefault > 0 )
+          {
+            // a new arena holds zeros, or what the runtime put there : every page is read and written back
+            const double t0 = mirror_now();
+            const size_t n_pages = arena_size / PAGE;
+            auto touch = [base,n_pages](size_t t, size_t nt)
+              {
+                volatile uint8_t* q = reinterpret_cast<uint8_t*>( base );
+                for(size_t i=(n_pages*t)/nt ; i<(n_pages*(t+1))/nt ; i++) { q[i*PAGE] = q[i*PAGE]; }
+              };
+            std::vector<std::thread> threads;
+            for(size_t t=1 ; t<m_prefault ; t++) threads.emplace_back( touch , t , m_prefault );
+            touch( 0 , m_prefault );
+            for(auto & th : threads) th.join();
+            m_t_prefault += mirror_now() - t0;
+          }
+          m_t_arena += mirror_now() - t_arena0;
           Arena ar { reinterpret_cast<uint8_t*>(base) , arena_size , bsize };
           account( ar , base , bsize , true );
           auto it = std::lower_bound( m_arenas.begin() , m_arenas.end() , ar , [](const Arena& x, const Arena& y)->bool { return x.base < y.base; } );
@@ -356,6 +415,14 @@ namespace onika
           m_whole_now = ( n_done < m_test_whole_uploads );
         }
         inline bool live_only() const { return m_live_only && ! m_whole_now; }
+
+        inline void arena_stats(char* line, size_t n)
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          std::snprintf( line , n , "%zu arenas created in %.1f ms , %s , pre-fault %zu threads %.1f ms , huge pages %s"
+                       , m_arenas.size() , m_t_arena*1e3 , m_arena_mmap ? "anonymous mappings" : "managed memory" , m_prefault , m_t_prefault*1e3
+                       , m_hugepage ? ( m_hugepage_errors == 0 ? "advised" : "advised, madvise failed" ) : "not advised" );
+        }
 
         // calls f( capacity , holds live blocks , device base reference ) for every arena and large block
         template<class FuncT>
@@ -419,11 +486,6 @@ namespace onika
       {
         static HipManagedPool * s_pool = new HipManagedPool(true);
         return *s_pool;
-      }
-
-      inline double mirror_now()
-      {
-        return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
       }
 
       // Copies between host memory and device memory go through a small page-locked buffer. The first hipMemcpy
@@ -759,6 +821,12 @@ namespace onika
                        , int(getpid()) , g.bytes_first_upload/1048576.0 , g.bytes_live_first_upload/1048576.0 , g.bytes_last_upload/1048576.0 , g.bytes_live_last_upload/1048576.0
                        , g.n_dev_free , g.bytes_dev_free/1048576.0 , ( g.bytes_dev_alloc - g.bytes_dev_free )/1048576.0 );
           std::cerr << line << std::flush;
+          {
+            char what[256];
+            hip_mirror_pool().arena_stats( what , sizeof(what) );
+            std::snprintf( line , sizeof(line) , "onika device mirror arenas [pid %d] : %s\n" , int(getpid()) , what );
+            std::cerr << line << std::flush;
+          }
           {
             auto & st = mirror_stage();
             char how[64];

@@ -182,7 +182,8 @@ int main()
   if( releases )
   {
     EXPECT( ranges.empty() , "%zu arenas with device memory, 0 expected" , ranges.size() );
-    EXPECT( device_free_mb() >= free0 - 16.0 , "device free memory %.0f MB, %.0f MB before the first upload" , device_free_mb() , free0 );
+    // free0 was read before the runtime took its own share of the device memory : free1 is the reference
+    EXPECT( device_free_mb() >= free1 + 0.75 * 192.0 , "device free memory %.0f MB, %.0f MB with both arenas, %.0f MB before the first upload" , device_free_mb() , free1 , free0 );
   }
   DeviceMirror::host_read();
   DeviceMirror::host_write();
