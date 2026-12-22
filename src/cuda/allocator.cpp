@@ -118,6 +118,7 @@ namespace onika
         // which must then hold as little padding as possible (a grid cell is often much smaller than a page).
         static inline constexpr size_t PAGE = 4096;
         static inline constexpr size_t MIRROR_UNIT = 64;
+        static inline constexpr size_t MIRROR_FIRST_ARENA_MB = 64;
 
         struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; uint8_t* dev = nullptr; };
         struct Large { size_t size = 0; uint8_t* dev = nullptr; };
@@ -132,6 +133,7 @@ namespace onika
         bool m_zero = false;
         const bool m_mirror = false;                                 // blocks have a device memory counterpart (see device_mirror.h)
         size_t m_unit = PAGE;                                        // block size and alignment granularity
+        size_t m_first_arena = 0;                                    // mirrored pool : size of the first arena, the next ones double up to m_arena_size
 
         HipManagedPool(bool mirror = false) : m_mirror(mirror)
         {
@@ -144,6 +146,10 @@ namespace onika
             const size_t u = env_size("ONIKA_HIP_DEVICE_MIRROR_BLOCK_BYTES",MIRROR_UNIT);
             m_unit = MIRROR_UNIT;
             while( m_unit < u && m_unit < PAGE ) m_unit *= 2;
+            // every arena has a device counterpart of the same size : start small and double, so that a small problem
+            // does not hold a full size arena of device memory. ONIKA_HIP_DEVICE_MIRROR_FIRST_ARENA_MB=256 gives back equal arenas
+            m_first_arena = ( ( env_size("ONIKA_HIP_DEVICE_MIRROR_FIRST_ARENA_MB",MIRROR_FIRST_ARENA_MB) << 20 ) / PAGE ) * PAGE;
+            m_first_arena = std::min( std::max( m_first_arena , 4 * m_pool_max ) , m_arena_size );
           }
         }
 
@@ -230,16 +236,23 @@ namespace onika
               return ptr;
             }
           }
+          size_t arena_size = m_arena_size;
+          if( m_mirror )
+          {
+            arena_size = m_first_arena;
+            for(size_t i=0 ; i<m_arenas.size() && arena_size<m_arena_size ; i++) arena_size *= 2;
+            arena_size = std::min( arena_size , m_arena_size );
+          }
           void* base = nullptr;
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, m_arena_size ) );
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
           if( base == nullptr ) return nullptr;
           if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
           {
             std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
             std::abort();
           }
-          hip_managed_advise( base , m_arena_size , true );
-          Arena ar { reinterpret_cast<uint8_t*>(base) , m_arena_size , bsize };
+          hip_managed_advise( base , arena_size , true );
+          Arena ar { reinterpret_cast<uint8_t*>(base) , arena_size , bsize };
           auto it = std::lower_bound( m_arenas.begin() , m_arenas.end() , ar , [](const Arena& x, const Arena& y)->bool { return x.base < y.base; } );
           m_current = it - m_arenas.begin();
           m_arenas.insert( it , ar );
@@ -305,6 +318,8 @@ namespace onika
         size_t n_upload = 0 , n_download = 0 , n_check = 0;
         size_t bytes_upload = 0 , bytes_download = 0;
         double t_upload = 0.0 , t_download = 0.0;
+        size_t n_dev_alloc = 0 , bytes_dev_alloc = 0 , bytes_first_upload = 0;
+        double t_dev_alloc = 0.0 , t_first_upload = 0.0;
         std::vector<uint8_t> scratch;
       };
 
@@ -457,8 +472,12 @@ namespace onika
             if( dev == nullptr )
             {
               void* p = nullptr;
+              const double ta = mirror_now();
               mirror_cu_ok( g , hipMalloc( &p , capacity ) , "hipMalloc" );
               dev = reinterpret_cast<uint8_t*>( p );
+              g.t_dev_alloc += mirror_now() - ta;
+              g.bytes_dev_alloc += capacity;
+              ++ g.n_dev_alloc;
             }
             if( used > 0 ) mirror_cu_ok( g , hipMemcpy( dev , host , used , hipMemcpyHostToDevice ) , "hipMemcpy (host to device)" );
             g.bytes_upload += used;
@@ -467,6 +486,7 @@ namespace onika
         ++ g.generation;
         ++ g.n_upload;
         g.t_upload += mirror_now() - t0;
+        if( g.n_upload == 1 ) { g.t_first_upload = g.t_upload; g.bytes_first_upload = g.bytes_upload; }
       }
 
       // device -> host, all blocks. mutex held.
@@ -540,6 +560,11 @@ namespace onika
           char line[320];
           std::snprintf( line , sizeof(line) , "onika device mirror [pid %d] : %zu uploads %.1f MB %.1f ms , %zu downloads %.1f MB %.1f ms , %zu checks\n"
                        , int(getpid()) , g.n_upload , g.bytes_upload/1048576.0 , g.t_upload*1e3 , g.n_download , g.bytes_download/1048576.0 , g.t_download*1e3 , g.n_check );
+          std::cerr << line << std::flush;
+          size_t n_ranges = 0 , host_capacity = 0 , host_used = 0;
+          hip_mirror_pool().for_each_range( [&](uint8_t*, size_t used, size_t capacity, uint8_t* &) { ++ n_ranges; host_capacity += capacity; host_used += used; } );
+          std::snprintf( line , sizeof(line) , "onika device mirror memory [pid %d] : %zu host ranges %.1f MB , %.1f MB in use , %zu device allocations %.1f MB %.1f ms , first upload %.1f MB %.1f ms\n"
+                       , int(getpid()) , n_ranges , host_capacity/1048576.0 , host_used/1048576.0 , g.n_dev_alloc , g.bytes_dev_alloc/1048576.0 , g.t_dev_alloc*1e3 , g.bytes_first_upload/1048576.0 , g.t_first_upload*1e3 );
           std::cerr << line << std::flush;
           if( g.n_guard > 0 || g.check )
           {
