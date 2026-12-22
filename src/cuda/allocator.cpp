@@ -16,6 +16,7 @@ KIND, either express or implied.  See the License for the
 specific language governing permissions and limitations
 under the License.
 */
+#include <cstdlib>
 #include <iostream>
 
 #ifdef ONIKA_CUDA_VERSION
@@ -175,7 +176,17 @@ namespace onika
           }
 #         ifdef ONIKA_HIP_VERSION
           { int dev = 0; (void) hipGetDevice(&dev);
-            (void) hipMemAdvise( ptr, s + add_info_size, hipMemAdviseSetCoarseGrain, dev ); }
+            (void) hipMemAdvise( ptr, s + add_info_size, hipMemAdviseSetCoarseGrain, dev );
+            // Keep managed blocks in host memory: the GPU maps them instead of migrating them into device memory.
+            // Without this, every block a kernel touches is migrated page fault by page fault to the device, and
+            // back again as soon as a host operator touches it (one small range per grid cell and neighbor stream).
+            // ONIKA_HIP_MANAGED_MIGRATION=1 restores the runtime default (migrate on first device access).
+            static const bool s_host_preferred = []() -> bool {
+                const char* e = std::getenv("ONIKA_HIP_MANAGED_MIGRATION");
+                return ! ( e != nullptr && e[0] != '\0' && e[0] != '0' );
+              }();
+            if( s_host_preferred ) { (void) hipMemAdvise( ptr, s + add_info_size, hipMemAdviseSetPreferredLocation, hipCpuDeviceId ); }
+          }
 #         endif
           if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"CUDA: alloc "<<s + add_info_size<<" ("<<s<<"+"<<add_info_size<<") bytes @"<<ptr<< " , align="<<a<<std::endl; }
           // lout << "cudaMallocManaged("<<s<<","<<a<<") -> @"<<ptr<<std::endl;
