@@ -156,7 +156,6 @@ namespace onika
         size_t m_test_whole_uploads = 0;                             // test hook, see begin_upload
         size_t m_prefault = 0;                                       // mirrored pool : threads that touch the pages of a new arena, 0 = none
         bool m_hugepage = false;                                     // mirrored pool : madvise(MADV_HUGEPAGE) on new arenas
-        bool m_arena_mmap = false;                                   // mirrored pool : arenas are anonymous mappings, not managed memory
         double m_t_arena = 0.0 , m_t_prefault = 0.0;                 // time spent in the creation of arenas, pre-fault included
         int m_hugepage_errors = 0;
         bool m_whole_now = false;
@@ -182,7 +181,6 @@ namespace onika
             // experiments on the cost of the first touch of the host pages of an arena, all off by default
             m_prefault = std::min( env_size("ONIKA_HIP_DEVICE_MIRROR_PREFAULT",0) , size_t(64) );
             m_hugepage = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE");
-            { const char* am = std::getenv("ONIKA_HIP_DEVICE_MIRROR_ARENA"); m_arena_mmap = ( am != nullptr && std::strcmp(am,"mmap") == 0 ); }
           }
         }
 
@@ -313,30 +311,14 @@ namespace onika
           void* base = nullptr;
           const double t_arena0 = mirror_now();
           static constexpr size_t HUGE = size_t(2) << 20;
-          if( m_mirror && m_arena_mmap )
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
+          if( base == nullptr ) return nullptr;
+          if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
           {
-            // anonymous mapping aligned on 2 MB. Kernels reach it through its device counterpart, or in place
-            // (HSA_XNACK=1) when the mirror cannot be used.
-            const size_t len = arena_size + HUGE;
-            void* m = mmap( nullptr , len , PROT_READ | PROT_WRITE , MAP_PRIVATE | MAP_ANONYMOUS , -1 , 0 );
-            if( m == MAP_FAILED ) return nullptr;
-            uint8_t* mb = reinterpret_cast<uint8_t*>( m );
-            const size_t head = ( HUGE - ( size_t( mb - (uint8_t*)nullptr ) % HUGE ) ) % HUGE;
-            if( head > 0 ) munmap( mb , head );
-            if( len - head - arena_size > 0 ) munmap( mb + head + arena_size , len - head - arena_size );
-            base = mb + head;
+            std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
+            std::abort();
           }
-          else
-          {
-            ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
-            if( base == nullptr ) return nullptr;
-            if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
-            {
-              std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
-              std::abort();
-            }
-            hip_managed_advise( base , arena_size , true );
-          }
+          hip_managed_advise( base , arena_size , true );
           if( m_mirror && m_hugepage )
           {
             uint8_t* b = reinterpret_cast<uint8_t*>( base );
@@ -420,7 +402,7 @@ namespace onika
         {
           std::lock_guard<std::mutex> lock(m_mutex);
           std::snprintf( line , n , "%zu arenas created in %.1f ms , %s , pre-fault %zu threads %.1f ms , huge pages %s"
-                       , m_arenas.size() , m_t_arena*1e3 , m_arena_mmap ? "anonymous mappings" : "managed memory" , m_prefault , m_t_prefault*1e3
+                       , m_arenas.size() , m_t_arena*1e3 , "managed memory" , m_prefault , m_t_prefault*1e3
                        , m_hugepage ? ( m_hugepage_errors == 0 ? "advised" : "advised, madvise failed" ) : "not advised" );
         }
 

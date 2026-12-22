@@ -63,10 +63,9 @@ namespace memory
       direct copies between host memory and device memory.
     ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS=N : the copies of the mirrored memory go through this buffer for the first N
       uploads (default 4) and are direct afterwards, 0 = always through the buffer.
-    Experiments on the first touch of the host pages of the arenas, off by default :
+    Diagnostics on the first touch of the host pages of the arenas, off by default (no gain measured) :
       ONIKA_HIP_DEVICE_MIRROR_PREFAULT=N : N threads touch every page of an arena when it is created.
       ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE=1 : madvise(MADV_HUGEPAGE) on the 2 MB aligned part of every new arena.
-      ONIKA_HIP_DEVICE_MIRROR_ARENA=mmap : arenas are anonymous mappings aligned on 2 MB, instead of managed memory.
     ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS=N : test hook, the first N uploads copy whole arenas, so that the next
       one releases the device memory of the arenas without live blocks (see tests/device_mirror_release.cu).
   */
