@@ -564,6 +564,12 @@ namespace onika
         size_t trace = 0;
         size_t trace_skip = 0;
         size_t n_upload = 0 , n_download = 0 , n_check = 0;
+        size_t n_check_upload = 0 , n_check_download = 0 , n_check_synced = 0 , n_resync = 0 , bytes_check = 0;
+        double t_check = 0.0;
+        size_t resync = 0;            // check mode : every resync-th device write acquisition goes through the host and back
+        std::atomic<size_t> n_acquire_write { 0 };
+        char corrupt_what = 0;        // test hook : 'u' device byte after an upload, 'd' host byte after a download
+        size_t corrupt_at = 0;
         size_t bytes_upload = 0 , bytes_download = 0;
         double t_upload = 0.0 , t_download = 0.0;
         size_t n_dev_alloc = 0 , bytes_dev_alloc = 0 , bytes_first_upload = 0;
@@ -586,6 +592,11 @@ namespace onika
             g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS") || env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_VERBOSE");
             g->trace = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE",0);
             g->trace_skip = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP",0);
+            if( g->check ) g->resync = env_size("ONIKA_HIP_DEVICE_MIRROR_CHECK_RESYNC",0);
+            {
+              const char* c = std::getenv("ONIKA_HIP_DEVICE_MIRROR_TEST_CORRUPT");
+              if( c != nullptr && ( c[0] == 'u' || c[0] == 'd' ) && std::atol(c+1) > 0 ) { g->corrupt_what = c[0]; g->corrupt_at = size_t( std::atol(c+1) ); }
+            }
             if( g->enabled ) std::atexit( device_mirror_at_exit );
             return g;
           }();
@@ -705,6 +716,9 @@ namespace onika
         g_mirror_guard_count.store( 0 );
       }
 
+      void mirror_compare(DeviceMirrorGlobals & g, const char* when);
+      void mirror_test_corrupt(DeviceMirrorGlobals & g, char what, size_t n);
+
       // host -> device, all blocks. mutex held.
       inline void mirror_upload(DeviceMirrorGlobals & g, int from_state)
       {
@@ -747,6 +761,8 @@ namespace onika
         ++ g.n_upload;
         g.t_upload += mirror_now() - t0;
         if( g.n_upload == 1 ) { g.t_first_upload = g.t_upload; g.bytes_first_upload = g.bytes_upload; g.bytes_live_first_upload = g.bytes_live_last_upload; }
+        mirror_test_corrupt( g , 'u' , g.n_upload );
+        if( g.check ) { mirror_compare( g , "upload" ); ++ g.n_check_upload; }
       }
 
       // device -> host, all blocks. mutex held.
@@ -765,11 +781,38 @@ namespace onika
         mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
         ++ g.n_download;
         g.t_download += mirror_now() - t0;
+        mirror_test_corrupt( g , 'd' , g.n_download );
+        if( g.check ) { mirror_compare( g , "download" ); ++ g.n_check_download; }
       }
 
-      // aborts if the two sides differ. mutex held, state SYNCED.
-      inline void mirror_compare(DeviceMirrorGlobals & g, const char* when)
+      // test hook : flips one byte in the middle of the first live run, on the device side after upload n ('u') or on the
+      // host side after download n ('d'). mutex held.
+      void mirror_test_corrupt(DeviceMirrorGlobals & g, char what, size_t n)
       {
+        if( g.corrupt_what != what || g.corrupt_at != n ) return;
+        bool done = false;
+        hip_mirror_pool().for_each_live_run( [&](uint8_t* host, size_t used, uint8_t* dev)
+          {
+            if( done || used == 0 ) return;
+            done = true;
+            const size_t off = used / 2;
+            if( what == 'u' )
+            {
+              uint8_t b = 0;
+              mirror_cu_ok( g , hipMemcpy( &b , dev + off , 1 , hipMemcpyDeviceToHost ) , "hipMemcpy (test)" );
+              b ^= 0x01;
+              mirror_cu_ok( g , hipMemcpy( dev + off , &b , 1 , hipMemcpyHostToDevice ) , "hipMemcpy (test)" );
+            }
+            else host[off] ^= 0x01;
+            std::cerr << "onika device mirror TEST : one bit flipped on the " << ( what == 'u' ? "device" : "host" ) << " side after " << ( what == 'u' ? "upload " : "download " ) << n
+                      << " , host " << (void*)( host + off ) << " , offset " << off << " of the first live run" << std::endl;
+          } );
+      }
+
+      // aborts if the two sides differ. mutex held, both sides valid (state SYNCED, or a copy was just made).
+      void mirror_compare(DeviceMirrorGlobals & g, const char* when)
+      {
+        const double t_check0 = mirror_now();
         mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
         size_t range_index = 0;
         hip_mirror_pool().for_each_live_run( [&](uint8_t* host, size_t used, uint8_t* dev)
@@ -777,6 +820,7 @@ namespace onika
             if( used > 0 )
             {
               if( g.scratch.size() < used ) g.scratch.resize( used );
+              g.bytes_check += used;
               mirror_cu_ok( g , mirror_copy( g.scratch.data() , dev , used , false , false ) , "hipMemcpy (check)" );
               if( std::memcmp( g.scratch.data() , host , used ) != 0 )
               {
@@ -793,6 +837,7 @@ namespace onika
             ++ range_index;
           } );
         ++ g.n_check;
+        g.t_check += mirror_now() - t_check0;
       }
 
       // fills the side that just became stale with a pattern that reads as NaN. mutex held.
@@ -813,6 +858,7 @@ namespace onika
         g.exiting = true;
         const int s = DeviceMirror::s_state.load();
         if( s == DeviceMirror::DEVICE_NEWER ) mirror_download( g , s );
+        else if( s == DeviceMirror::SYNCED && g.check ) { mirror_compare( g , "exit" ); ++ g.n_check_synced; }
         DeviceMirror::s_state.store( DeviceMirror::HOST_NEWER );
         if( g.stats )
         {
@@ -843,6 +889,12 @@ namespace onika
             else std::snprintf( how , sizeof(how) , "through a %zu MB page-locked buffer for %zu uploads then direct (%zu direct)" , st.size >> 20 , st.stage_uploads , st.n_arena_direct );
             std::snprintf( line , sizeof(line) , "onika device mirror copies [pid %d] : %s , %zu host to device , %zu device to host , %zu device buffer uploads %.1f MB %.1f ms\n"
                          , int(getpid()) , how , st.n_to_device , st.n_to_host , st.n_buffers , st.bytes_buffers/1048576.0 , st.t_buffers*1e3 );
+            std::cerr << line << std::flush;
+          }
+          if( g.check )
+          {
+            std::snprintf( line , sizeof(line) , "onika device mirror checks [pid %d] : %zu compares of the two sides , %.1f MB %.1f ms : %zu after an upload , %zu after a download , %zu when both sides stop being valid ; %zu resyncs (every %zu device write acquisitions)\n"
+                         , int(getpid()) , g.n_check , g.bytes_check/1048576.0 , g.t_check*1e3 , g.n_check_upload , g.n_check_download , g.n_check_synced , g.n_resync , g.resync );
             std::cerr << line << std::flush;
           }
           if( g.n_guard > 0 || g.check )
@@ -878,7 +930,7 @@ namespace onika
       const int s = s_state.load();
       if( s == HOST_NEWER ) return;
       if( s == DEVICE_NEWER ) mirror_download( g , s );
-      else if( g.check ) mirror_compare( g , "host write" );
+      else if( g.check ) { mirror_compare( g , "host write" ); ++ g.n_check_synced; }
       if( g.check ) mirror_poison( g , true );
       s_state.store( HOST_NEWER , std::memory_order_release );
     }
@@ -904,14 +956,30 @@ namespace onika
     bool DeviceMirror::device_acquire(bool write)
     {
       const int s0 = s_state.load(std::memory_order_acquire);
-      if( s0 == DEVICE_NEWER || ( s0 == SYNCED && ! write ) ) return true;
       auto & g = device_mirror_globals();
+      if( s0 == DEVICE_NEWER && write && g.resync > 0 && ( g.n_acquire_write.fetch_add(1) + 1 ) % g.resync == 0 )
+      {
+        // check mode : the device content goes to the host and back, through a poisoned device side. Whatever the
+        // copies do not carry is lost, and the two sides are compared after each copy.
+        std::lock_guard<std::mutex> lock( g.mutex );
+        if( ! g.exiting && s_state.load() == DEVICE_NEWER )
+        {
+          mirror_download( g , DEVICE_NEWER );
+          mirror_poison( g , true );
+          mirror_upload( g , DEVICE_NEWER );
+          mirror_poison( g , false );
+          mirror_guard_protect( g );
+          ++ g.n_resync;
+        }
+        return true;
+      }
+      if( s0 == DEVICE_NEWER || ( s0 == SYNCED && ! write ) ) return true;
       if( ! ( g.enabled && GenericHostAllocator::cuda_enabled() ) ) return false;
       std::lock_guard<std::mutex> lock( g.mutex );
       if( g.exiting ) return false;
       const int s = s_state.load();
       if( s == HOST_NEWER ) mirror_upload( g , s );
-      else if( s == SYNCED && write && g.check ) mirror_compare( g , "device write" );
+      else if( s == SYNCED && write && g.check ) { mirror_compare( g , "device write" ); ++ g.n_check_synced; }
       if( write && s != DEVICE_NEWER )
       {
         if( g.check ) mirror_poison( g , false );

@@ -50,11 +50,18 @@ namespace memory
 
     ONIKA_HIP_DEVICE_MIRROR=0 disables the mirror : CUDA_HOST_MIRROR is never selected, the state never leaves
       HOST_NEWER and device_acquire() always returns false.
-    ONIKA_HIP_DEVICE_MIRROR_CHECK=1 : each time the state leaves SYNCED, compares the two sides and aborts if they
-      differ ; each time one side becomes stale, fills it with a NaN pattern. While the device side is the only valid
+    ONIKA_HIP_DEVICE_MIRROR_CHECK=1 : compares the two sides, and aborts if they differ, after every upload, after every
+      download (the one made at exit included) and each time the state leaves SYNCED ; each time one side becomes
+      stale, fills it with a NaN pattern. A compare reads the device side back through the page-locked buffer : it
+      verifies the copies and that neither side changed while both were valid. A device side error made while the
+      device side is the only valid one cannot be seen this way. While the device side is the only valid
       one, the host pages of the mirrored blocks are also made inaccessible (mprotect) : host code that touches them
       without host_read() / host_write() stops on a SIGSEGV reported with the address and a backtrace.
       ONIKA_HIP_DEVICE_MIRROR_GUARD=0 keeps the checks without this page protection.
+      ONIKA_HIP_DEVICE_MIRROR_CHECK_RESYNC=N : with the checks, every N-th device_acquire(true) made while the device
+      side is the valid one brings it to the host and back through a poisoned device side, as a host write followed
+      by a device write would. Results must not change ; this exercises the copies and the compares in runs that
+      otherwise stay on the device.
     ONIKA_HIP_DEVICE_MIRROR_STATS=1 (or ONIKA_HIP_DEVICE_MIRROR_VERBOSE=1) : prints the number, volume and time of the copies at exit.
     ONIKA_HIP_DEVICE_MIRROR_TRACE=N : prints a backtrace for N copies, after skipping ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP.
     ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY=0 : copies the whole used part of every arena, instead of the parts that hold live
@@ -68,6 +75,8 @@ namespace memory
       ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE=1 : madvise(MADV_HUGEPAGE) on the 2 MB aligned part of every new arena.
     ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS=N : test hook, the first N uploads copy whole arenas, so that the next
       one releases the device memory of the arenas without live blocks (see tests/device_mirror_release.cu).
+    ONIKA_HIP_DEVICE_MIRROR_TEST_CORRUPT=uN | dN : test hook, flips one bit of the device side right after upload N, or
+      of the host side right after download N : with the checks on, the run must abort on the next compare.
   */
   struct DeviceMirror
   {

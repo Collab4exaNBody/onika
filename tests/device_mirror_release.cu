@@ -24,6 +24,8 @@ under the License.
 //   3. allocates again, into the arena without device memory, uploads : it must get device memory again
 //   4. releases everything, uploads : no device memory left ; one more block and upload
 // Run it as is, and with ONIKA_HIP_DEVICE_MIRROR_CHECK=1. Exit code 0 and "PASS" on success.
+// DEVICE_MIRROR_TEST_SYNCED_CORRUPT=device|host (with ONIKA_HIP_DEVICE_MIRROR_CHECK=1) : in step 2, while both sides are
+// valid, one byte is changed on that side behind the back of the mirror : the check must abort the run.
 
 #include <onika/cuda/cuda.h>
 #include <onika/cuda/cuda_context.h>
@@ -154,6 +156,17 @@ int main()
   DeviceMirror::host_read();
   { size_t n = 0; for(size_t i=0;i<BLOCK;i++) if( kept[0].ptr[i] != 0x5A ) ++n; EXPECT( n == 0 , "%zu bytes written on the device did not come back to the host" , n ); }
   for(size_t i=1;i<kept.size();i++) if( ! host_matches(kept[i]) ) { EXPECT( false , "host side of block %u changed by the download" , kept[i].id ); break; }
+  if( const char* c = std::getenv("DEVICE_MIRROR_TEST_SYNCED_CORRUPT") )
+  {
+    if( ! DeviceMirror::check_enabled() ) { std::printf("DEVICE_MIRROR_TEST_SYNCED_CORRUPT needs ONIKA_HIP_DEVICE_MIRROR_CHECK=1 : SKIPPED\n"); return 0; }
+    Block & b = kept[ kept.size() / 2 ];
+    if( c[0] == 'd' ) { ONIKA_CU_CHECK_ERRORS( hipMemset( DeviceMirror::translate( ranges , b.ptr ) + BLOCK/2 , 0xA5 , 1 ) ); ONIKA_CU_CHECK_ERRORS( hipDeviceSynchronize() ); }
+    else b.ptr[BLOCK/2] ^= 0x01;
+    std::printf("   one byte changed on the %s side of block %u while both sides are valid : the check must stop the run now\n", c[0]=='d' ? "device" : "host" , b.id ); std::fflush(stdout);
+    DeviceMirror::host_write();
+    std::printf("FAIL : the change was not detected\n");
+    return 2;
+  }
 
   // 3. blocks again, in the arena that has no device memory anymore
   DeviceMirror::host_write();
