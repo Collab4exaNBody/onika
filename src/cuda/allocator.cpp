@@ -29,11 +29,213 @@ under the License.
 
 #include <cstring>
 
+#ifdef ONIKA_HIP_VERSION
+#include <mutex>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#endif
+
 namespace onika
 {
   namespace memory
   {
-  
+
+#   ifdef ONIKA_HIP_VERSION
+    /*
+      Placement of managed (hipMallocManaged) memory on HIP devices. ONIKA_HIP_MANAGED_PLACEMENT selects one of :
+
+      pool (default) : managed blocks are carved out of a few large managed arenas whose preferred location is the
+        host, and recycled through per size free lists. Nothing migrates : what the host writes stays in host memory
+        and kernels access it in place. Compared to one hipMallocManaged per block, the driver handles a few address
+        ranges instead of one per grid cell (a unified memory operation costs 0.2 to 0.4 ms per range), and a block
+        that is released and allocated again does not go through the driver at all.
+      host : one hipMallocManaged per block, preferred location host.
+      migration : one hipMallocManaged per block, runtime default (page fault driven migration both ways).
+        ONIKA_HIP_MANAGED_MIGRATION=1 is kept as a synonym.
+
+      ONIKA_HIP_MANAGED_ARENA_MB (default 256) and ONIKA_HIP_MANAGED_POOL_MAX_KB (default 4096, largest pooled block)
+      tune the pool. Larger blocks get their own hipMallocManaged, with the same advice.
+      ONIKA_HIP_MANAGED_POOL_ZERO=1 zero fills recycled blocks (fresh ones always are).
+    */
+    namespace
+    {
+      enum class HipManagedPlacement { POOL , HOST , MIGRATION };
+
+      inline bool env_is_set_true(const char* name)
+      {
+        const char* e = std::getenv(name);
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }
+
+      inline size_t env_size(const char* name, size_t dflt)
+      {
+        const char* e = std::getenv(name);
+        if( e == nullptr || e[0] == '\0' ) return dflt;
+        char* endp = nullptr;
+        const unsigned long long v = std::strtoull( e , &endp , 10 );
+        return ( endp == e || v == 0 ) ? dflt : static_cast<size_t>(v);
+      }
+
+      inline HipManagedPlacement hip_managed_placement()
+      {
+        static const HipManagedPlacement s_placement = []() -> HipManagedPlacement {
+            const char* e = std::getenv("ONIKA_HIP_MANAGED_PLACEMENT");
+            if( e != nullptr && e[0] != '\0' )
+            {
+              if( std::strcmp(e,"pool") == 0 ) return HipManagedPlacement::POOL;
+              if( std::strcmp(e,"host") == 0 ) return HipManagedPlacement::HOST;
+              if( std::strcmp(e,"migration") == 0 ) return HipManagedPlacement::MIGRATION;
+              std::cerr << "ONIKA_HIP_MANAGED_PLACEMENT=" << e << " is not one of pool, host, migration" << std::endl;
+              std::abort();
+            }
+            if( env_is_set_true("ONIKA_HIP_MANAGED_MIGRATION") ) return HipManagedPlacement::MIGRATION;
+            return HipManagedPlacement::POOL;
+          }();
+        return s_placement;
+      }
+
+      inline void hip_managed_advise(void* ptr, size_t sz, bool host_preferred)
+      {
+        int dev = 0; (void) hipGetDevice(&dev);
+        (void) hipMemAdvise( ptr, sz, hipMemAdviseSetCoarseGrain, dev );
+        if( host_preferred ) { (void) hipMemAdvise( ptr, sz, hipMemAdviseSetPreferredLocation, hipCpuDeviceId ); }
+      }
+
+      struct HipManagedPool
+      {
+        // Pooled blocks start on a page and span whole pages, as blocks obtained from hipMallocManaged do : two blocks
+        // never share a page.
+        static inline constexpr size_t PAGE = 4096;
+
+        struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; };
+
+        std::mutex m_mutex;
+        std::vector<Arena> m_arenas;                                 // sorted by base address
+        ssize_t m_current = -1;                                      // arena new blocks are carved from
+        std::unordered_map< size_t , std::vector<void*> > m_free;    // released blocks, by block size
+        std::unordered_map< void* , size_t > m_large;                // blocks that have their own hipMallocManaged
+        size_t m_arena_size = 0;
+        size_t m_pool_max = 0;
+        bool m_zero = false;
+
+        HipManagedPool()
+        {
+          m_arena_size = ( ( env_size("ONIKA_HIP_MANAGED_ARENA_MB",256) << 20 ) / PAGE ) * PAGE;
+          m_pool_max = std::min( env_size("ONIKA_HIP_MANAGED_POOL_MAX_KB",4096) << 10 , m_arena_size / 4 );
+          m_zero = env_is_set_true("ONIKA_HIP_MANAGED_POOL_ZERO");
+        }
+
+        // block size served for a request of n bytes : whole pages, 8 sizes per power of two above 8 pages
+        static inline size_t block_size(size_t n)
+        {
+          if( n < PAGE ) n = PAGE;
+          size_t step = PAGE;
+          if( n > 8 * PAGE )
+          {
+            const int b = 63 - __builtin_clzll( static_cast<unsigned long long>( n - 1 ) ); // 2^b < n <= 2^(b+1)
+            step = size_t(1) << ( b - 3 );
+          }
+          return ( ( n + step - 1 ) / step ) * step;
+        }
+
+        inline ssize_t find_arena(const void* ptr) const
+        {
+          const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+          size_t lo = 0 , hi = m_arenas.size();
+          while( lo < hi )
+          {
+            const size_t mid = ( lo + hi ) / 2;
+            if( p < m_arenas[mid].base ) hi = mid;
+            else if( p >= m_arenas[mid].base + m_arenas[mid].capacity ) lo = mid + 1;
+            else return static_cast<ssize_t>(mid);
+          }
+          return -1;
+        }
+
+        inline void* allocate_large(size_t n)
+        {
+          void* ptr = nullptr;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &ptr, n ) );
+          if( ptr == nullptr ) return nullptr;
+          hip_managed_advise( ptr , n , true );
+          std::lock_guard<std::mutex> lock(m_mutex);
+          m_large[ptr] = n;
+          return ptr;
+        }
+
+        // n : requested bytes, trailer included
+        inline void* allocate(size_t n, size_t a)
+        {
+          if( a > PAGE ) return allocate_large(n);
+          const size_t bsize = block_size(n);
+          if( bsize > m_pool_max ) return allocate_large(n);
+
+          void* recycled = nullptr;
+          {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto & fl = m_free[bsize];
+            if( ! fl.empty() ) { recycled = fl.back(); fl.pop_back(); }
+          }
+          if( recycled != nullptr )
+          {
+            // unlike a block fresh from hipMallocManaged, a recycled block is not zero filled, unless asked for
+            if( m_zero ) std::memset( recycled , 0 , n );
+            return recycled;
+          }
+
+          std::lock_guard<std::mutex> lock(m_mutex);
+          if( m_current >= 0 )
+          {
+            Arena & ar = m_arenas[m_current];
+            if( ar.used + bsize <= ar.capacity )
+            {
+              void* ptr = ar.base + ar.used;
+              ar.used += bsize;
+              return ptr;
+            }
+          }
+          void* base = nullptr;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, m_arena_size ) );
+          if( base == nullptr ) return nullptr;
+          if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
+          {
+            std::cerr << "hipMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
+            std::abort();
+          }
+          hip_managed_advise( base , m_arena_size , true );
+          Arena ar { reinterpret_cast<uint8_t*>(base) , m_arena_size , bsize };
+          auto it = std::lower_bound( m_arenas.begin() , m_arenas.end() , ar , [](const Arena& x, const Arena& y)->bool { return x.base < y.base; } );
+          m_current = it - m_arenas.begin();
+          m_arenas.insert( it , ar );
+          return base;
+        }
+
+        // n : requested bytes, trailer included
+        inline void deallocate(void* ptr, size_t n)
+        {
+          {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if( find_arena(ptr) >= 0 )
+            {
+              m_free[ block_size(n) ].push_back( ptr );
+              return;
+            }
+            m_large.erase( ptr );
+          }
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(ptr) );
+        }
+      };
+
+      inline HipManagedPool & hip_managed_pool()
+      {
+        // never destroyed : blocks may be released by static destructors, after the device has been finalized
+        static HipManagedPool * s_pool = new HipManagedPool();
+        return *s_pool;
+      }
+    }
+#   endif
+
 #   ifdef ONIKA_CUDA_VERSION
     bool GenericHostAllocator::s_enable_cuda = true;
     bool GenericHostAllocator::cuda_enabled()
@@ -133,7 +335,10 @@ namespace onika
           break;
         case HostAllocationPolicy::CUDA_HOST :
           if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"CUDA: free "<<info.size()<<" bytes @"<<info.base_ptr()<<" align="<<info.alignment()<<std::endl; }
-#         ifdef ONIKA_CUDA_VERSION
+#         if defined(ONIKA_HIP_VERSION)
+          if( hip_managed_placement() == HipManagedPlacement::POOL ) { hip_managed_pool().deallocate( info.alloc_base , s + add_info_size ); }
+          else { ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(info.alloc_base) ); }
+#         elif defined(ONIKA_CUDA_VERSION)
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(info.alloc_base) );
 #         else
           std::cerr << "Free memory with type CUDA_HOST but cuda is not available" << std::endl;
@@ -167,27 +372,29 @@ namespace onika
         {
 #         if defined(ONIKA_CUDA_VERSION)
           ptr = nullptr;
+#         ifdef ONIKA_HIP_VERSION
+          const auto placement = hip_managed_placement();
+          if( placement == HipManagedPlacement::POOL )
+          {
+            ptr = hip_managed_pool().allocate( s + add_info_size , a );
+          }
+          else
+          {
+            ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &ptr, s + add_info_size ) );
+            // host : keep managed blocks in host memory, the GPU maps them instead of migrating them into device memory.
+            // migration : runtime default, every block a kernel touches is migrated page fault by page fault to the
+            // device, and back again as soon as a host operator touches it.
+            hip_managed_advise( ptr , s + add_info_size , placement == HipManagedPlacement::HOST );
+          }
+#         else
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &ptr, s + add_info_size ) );
+#         endif
           auto pa = reinterpret_cast<uint8_t*>(ptr) - (uint8_t*)nullptr;
           if( ( pa % a ) != 0 )
           {
             std::cerr << "cudaMallocManaged returned a pointer that is not aligned on a "<<a<<" bytes boundary"<<std::endl;
             std::abort();
           }
-#         ifdef ONIKA_HIP_VERSION
-          { int dev = 0; (void) hipGetDevice(&dev);
-            (void) hipMemAdvise( ptr, s + add_info_size, hipMemAdviseSetCoarseGrain, dev );
-            // Keep managed blocks in host memory: the GPU maps them instead of migrating them into device memory.
-            // Without this, every block a kernel touches is migrated page fault by page fault to the device, and
-            // back again as soon as a host operator touches it (one small range per grid cell and neighbor stream).
-            // ONIKA_HIP_MANAGED_MIGRATION=1 restores the runtime default (migrate on first device access).
-            static const bool s_host_preferred = []() -> bool {
-                const char* e = std::getenv("ONIKA_HIP_MANAGED_MIGRATION");
-                return ! ( e != nullptr && e[0] != '\0' && e[0] != '0' );
-              }();
-            if( s_host_preferred ) { (void) hipMemAdvise( ptr, s + add_info_size, hipMemAdviseSetPreferredLocation, hipCpuDeviceId ); }
-          }
-#         endif
           if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"CUDA: alloc "<<s + add_info_size<<" ("<<s<<"+"<<add_info_size<<") bytes @"<<ptr<< " , align="<<a<<std::endl; }
           // lout << "cudaMallocManaged("<<s<<","<<a<<") -> @"<<ptr<<std::endl;
 #         else
