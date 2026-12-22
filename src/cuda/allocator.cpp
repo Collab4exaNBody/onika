@@ -354,6 +354,9 @@ namespace onika
           const MirrorGuardRange & r = g_mirror_guard_ranges[i];
           if( a >= r.base && a < r.base + r.size )
           {
+            // several threads of a parallel region usually fault together : only the first one reports
+            static std::atomic<int> reported { 0 };
+            if( reported.exchange( 1 ) != 0 ) { for(;;) pause(); }
             char head[256];
             const int len = std::snprintf( head , sizeof(head) , "==== onika device mirror guard [pid %d] : host access to mirrored memory at %p (block #%zu, offset %zu) while the device side is newer : missing host_read() / host_write()\n"
                                          , int(getpid()) , (const void*) a , i , size_t( a - r.base ) );
