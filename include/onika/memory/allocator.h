@@ -37,7 +37,8 @@ namespace memory
   {
     MALLOC       = 0 ,
     CUDA_HOST    = 1 ,
-    UNIFIED_HOST = 2   // GPU-addressable memory from posix_memalign: unified-memory APUs only (see set_unified_memory)
+    UNIFIED_HOST = 2 , // GPU-addressable memory from posix_memalign: unified-memory APUs only (see set_unified_memory)
+    CUDA_HOST_MIRROR = 3 // as CUDA_HOST, with a device memory counterpart (see device_mirror.h). HIP devices only.
   };
 
 # ifdef ONIKA_CUDA_VERSION
@@ -96,6 +97,9 @@ namespace memory
     HostAllocationPolicy get_policy() const;
     bool allocates_gpu_addressable() const;
     void set_gpu_addressable_allocation(bool yn );
+    // call after set_gpu_addressable_allocation(true) : blocks get a device memory counterpart, if available and enabled
+    void set_device_mirrored(bool yn);
+    bool device_mirrored() const;
     
     HostAllocationPolicy m_alloc_policy = HostAllocationPolicy::MALLOC;
 

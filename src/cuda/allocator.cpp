@@ -25,6 +25,7 @@ under the License.
 #endif
 
 #include <onika/memory/allocator.h>
+#include <onika/memory/device_mirror.h>
 #include <onika/debug.h>
 
 #include <cstring>
@@ -34,6 +35,9 @@ under the License.
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <chrono>
+#include <execinfo.h>
+#include <unistd.h>
 #endif
 
 namespace onika
@@ -108,18 +112,20 @@ namespace onika
         // never share a page.
         static inline constexpr size_t PAGE = 4096;
 
-        struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; };
+        struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; uint8_t* dev = nullptr; };
+        struct Large { size_t size = 0; uint8_t* dev = nullptr; };
 
         std::mutex m_mutex;
         std::vector<Arena> m_arenas;                                 // sorted by base address
         ssize_t m_current = -1;                                      // arena new blocks are carved from
         std::unordered_map< size_t , std::vector<void*> > m_free;    // released blocks, by block size
-        std::unordered_map< void* , size_t > m_large;                // blocks that have their own hipMallocManaged
+        std::unordered_map< void* , Large > m_large;                 // blocks that have their own hipMallocManaged
         size_t m_arena_size = 0;
         size_t m_pool_max = 0;
         bool m_zero = false;
+        const bool m_mirror = false;                                 // blocks have a device memory counterpart (see device_mirror.h)
 
-        HipManagedPool()
+        HipManagedPool(bool mirror = false) : m_mirror(mirror)
         {
           m_arena_size = ( ( env_size("ONIKA_HIP_MANAGED_ARENA_MB",256) << 20 ) / PAGE ) * PAGE;
           m_pool_max = std::min( env_size("ONIKA_HIP_MANAGED_POOL_MAX_KB",4096) << 10 , m_arena_size / 4 );
@@ -160,13 +166,15 @@ namespace onika
           if( ptr == nullptr ) return nullptr;
           hip_managed_advise( ptr , n , true );
           std::lock_guard<std::mutex> lock(m_mutex);
-          m_large[ptr] = n;
+          m_large[ptr] = Large{ n , nullptr };
           return ptr;
         }
 
         // n : requested bytes, trailer included
         inline void* allocate(size_t n, size_t a)
         {
+          // the block and its trailer are written by the host
+          if( m_mirror ) DeviceMirror::host_write();
           if( a > PAGE ) return allocate_large(n);
           const size_t bsize = block_size(n);
           if( bsize > m_pool_max ) return allocate_large(n);
@@ -214,6 +222,9 @@ namespace onika
         // n : requested bytes, trailer included
         inline void deallocate(void* ptr, size_t n)
         {
+          // device images made of pointers to this block become invalid
+          if( m_mirror ) DeviceMirror::host_write();
+          uint8_t* dev = nullptr;
           {
             std::lock_guard<std::mutex> lock(m_mutex);
             if( find_arena(ptr) >= 0 )
@@ -221,9 +232,20 @@ namespace onika
               m_free[ block_size(n) ].push_back( ptr );
               return;
             }
-            m_large.erase( ptr );
+            auto it = m_large.find( ptr );
+            if( it != m_large.end() ) { dev = it->second.dev; m_large.erase( it ); }
           }
+          if( dev != nullptr ) { (void) hipFree( dev ); }
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(ptr) );
+        }
+
+        // calls f( host base , bytes in use , capacity , device base reference ) for every arena and large block
+        template<class FuncT>
+        inline void for_each_range(FuncT f)
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          for(auto & ar : m_arenas) { f( ar.base , ar.used , ar.capacity , ar.dev ); }
+          for(auto & lb : m_large) { f( reinterpret_cast<uint8_t*>(lb.first) , lb.second.size , lb.second.size , lb.second.dev ); }
         }
       };
 
@@ -233,7 +255,315 @@ namespace onika
         static HipManagedPool * s_pool = new HipManagedPool();
         return *s_pool;
       }
+
+      // pool of the blocks that have a device memory counterpart
+      inline HipManagedPool & hip_mirror_pool()
+      {
+        static HipManagedPool * s_pool = new HipManagedPool(true);
+        return *s_pool;
+      }
+
+      struct DeviceMirrorGlobals
+      {
+        std::mutex mutex;
+        uint64_t generation = 0;
+        bool enabled = false;
+        bool check = false;
+        bool stats = false;
+        bool exiting = false;
+        size_t trace = 0;
+        size_t trace_skip = 0;
+        size_t n_upload = 0 , n_download = 0 , n_check = 0;
+        size_t bytes_upload = 0 , bytes_download = 0;
+        double t_upload = 0.0 , t_download = 0.0;
+        std::vector<uint8_t> scratch;
+      };
+
+      inline double mirror_now()
+      {
+        return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+      }
+
+      void device_mirror_at_exit();
+
+      inline DeviceMirrorGlobals & device_mirror_globals()
+      {
+        static DeviceMirrorGlobals * s_g = []() -> DeviceMirrorGlobals* {
+            auto * g = new DeviceMirrorGlobals();
+            const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR");
+            const bool opt_out = ( e != nullptr && e[0] == '0' );
+            g->enabled = ( hip_managed_placement() == HipManagedPlacement::POOL ) && ! opt_out;
+            g->check = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_CHECK");
+            g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS");
+            g->trace = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE",0);
+            g->trace_skip = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP",0);
+            if( g->enabled ) std::atexit( device_mirror_at_exit );
+            return g;
+          }();
+        return *s_g;
+      }
+
+      inline void mirror_trace(DeviceMirrorGlobals & g, const char* what, int from_state)
+      {
+        if( g.trace == 0 ) return;
+        if( g.trace_skip > 0 ) { -- g.trace_skip; return; }
+        -- g.trace;
+        void* frames[48];
+        const int n = backtrace( frames , 48 );
+        char head[160];
+        const int len = std::snprintf( head , sizeof(head) , "==== onika device mirror [pid %d] : %s (state %d, generation %llu)\n" , int(getpid()) , what , from_state , (unsigned long long) g.generation );
+        if( len > 0 ) { [[maybe_unused]] auto w = write( 2 , head , size_t(len) ); }
+        backtrace_symbols_fd( frames , n , 2 );
+      }
+
+      inline bool mirror_cu_ok(DeviceMirrorGlobals & g, hipError_t err, const char* what)
+      {
+        if( err == hipSuccess ) return true;
+        if( g.exiting ) return false; // the device may already be gone when the process exits
+        std::cerr << "onika device mirror : " << what << " failed : " << hipGetErrorString(err) << std::endl;
+        std::abort();
+        return false;
+      }
+
+      // host -> device, all blocks. mutex held.
+      inline void mirror_upload(DeviceMirrorGlobals & g, int from_state)
+      {
+        mirror_trace( g , "upload" , from_state );
+        const double t0 = mirror_now();
+        mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
+        hip_mirror_pool().for_each_range( [&g](uint8_t* host, size_t used, size_t capacity, uint8_t* & dev)
+          {
+            if( dev == nullptr )
+            {
+              void* p = nullptr;
+              mirror_cu_ok( g , hipMalloc( &p , capacity ) , "hipMalloc" );
+              dev = reinterpret_cast<uint8_t*>( p );
+            }
+            if( used > 0 ) mirror_cu_ok( g , hipMemcpy( dev , host , used , hipMemcpyHostToDevice ) , "hipMemcpy (host to device)" );
+            g.bytes_upload += used;
+          } );
+        mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
+        ++ g.generation;
+        ++ g.n_upload;
+        g.t_upload += mirror_now() - t0;
+      }
+
+      // device -> host, all blocks. mutex held.
+      inline void mirror_download(DeviceMirrorGlobals & g, int from_state)
+      {
+        mirror_trace( g , "download" , from_state );
+        const double t0 = mirror_now();
+        if( ! mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" ) ) return;
+        hip_mirror_pool().for_each_range( [&g](uint8_t* host, size_t used, size_t, uint8_t* & dev)
+          {
+            // a block without device counterpart was allocated after the last upload : nothing to bring back
+            if( dev == nullptr || used == 0 ) return;
+            mirror_cu_ok( g , hipMemcpy( host , dev , used , hipMemcpyDeviceToHost ) , "hipMemcpy (device to host)" );
+            g.bytes_download += used;
+          } );
+        mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
+        ++ g.n_download;
+        g.t_download += mirror_now() - t0;
+      }
+
+      // aborts if the two sides differ. mutex held, state SYNCED.
+      inline void mirror_compare(DeviceMirrorGlobals & g, const char* when)
+      {
+        mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
+        size_t range_index = 0;
+        hip_mirror_pool().for_each_range( [&](uint8_t* host, size_t used, size_t, uint8_t* & dev)
+          {
+            if( dev != nullptr && used > 0 )
+            {
+              if( g.scratch.size() < used ) g.scratch.resize( used );
+              mirror_cu_ok( g , hipMemcpy( g.scratch.data() , dev , used , hipMemcpyDeviceToHost ) , "hipMemcpy (check)" );
+              if( std::memcmp( g.scratch.data() , host , used ) != 0 )
+              {
+                size_t first = 0; while( g.scratch[first] == host[first] ) ++ first;
+                size_t n_diff = 0; for(size_t i=0;i<used;i++) if( g.scratch[i] != host[i] ) ++ n_diff;
+                std::cerr << "onika device mirror check FAILED (" << when << ") : block #" << range_index << " host " << (void*) host << " device " << (void*) dev
+                          << " : " << n_diff << " of " << used << " bytes differ, first at offset " << first << " (page " << first/4096 << ")" << std::endl;
+                void* frames[48];
+                const int n = backtrace( frames , 48 );
+                backtrace_symbols_fd( frames , n , 2 );
+                std::abort();
+              }
+            }
+            ++ range_index;
+          } );
+        ++ g.n_check;
+      }
+
+      // fills the side that just became stale with a pattern that reads as NaN. mutex held.
+      inline void mirror_poison(DeviceMirrorGlobals & g, bool device_side)
+      {
+        hip_mirror_pool().for_each_range( [&](uint8_t* host, size_t used, size_t, uint8_t* & dev)
+          {
+            if( dev == nullptr || used == 0 ) return;
+            if( device_side ) mirror_cu_ok( g , hipMemset( dev , 0xFF , used ) , "hipMemset" );
+            else std::memset( host , 0xFF , used );
+          } );
+      }
+
+      void device_mirror_at_exit()
+      {
+        auto & g = device_mirror_globals();
+        std::lock_guard<std::mutex> lock( g.mutex );
+        g.exiting = true;
+        const int s = DeviceMirror::s_state.load();
+        if( s == DeviceMirror::DEVICE_NEWER ) mirror_download( g , s );
+        DeviceMirror::s_state.store( DeviceMirror::HOST_NEWER );
+        if( g.stats )
+        {
+          char line[320];
+          std::snprintf( line , sizeof(line) , "onika device mirror [pid %d] : %zu uploads %.1f MB %.1f ms , %zu downloads %.1f MB %.1f ms , %zu checks\n"
+                       , int(getpid()) , g.n_upload , g.bytes_upload/1048576.0 , g.t_upload*1e3 , g.n_download , g.bytes_download/1048576.0 , g.t_download*1e3 , g.n_check );
+          std::cerr << line << std::flush;
+        }
+      }
     }
+#   endif
+
+    // ---------------- device mirror ----------------
+
+    std::atomic<int> DeviceMirror::s_state { DeviceMirror::HOST_NEWER };
+
+#   ifdef ONIKA_HIP_VERSION
+
+    bool DeviceMirror::enabled()
+    {
+      return device_mirror_globals().enabled && GenericHostAllocator::cuda_enabled();
+    }
+
+    bool DeviceMirror::check_enabled()
+    {
+      return device_mirror_globals().check;
+    }
+
+    void DeviceMirror::host_write_slow()
+    {
+      auto & g = device_mirror_globals();
+      std::lock_guard<std::mutex> lock( g.mutex );
+      const int s = s_state.load();
+      if( s == HOST_NEWER ) return;
+      if( s == DEVICE_NEWER ) mirror_download( g , s );
+      else if( g.check ) mirror_compare( g , "host write" );
+      if( g.check ) mirror_poison( g , true );
+      s_state.store( HOST_NEWER , std::memory_order_release );
+    }
+
+    void DeviceMirror::host_read_slow()
+    {
+      auto & g = device_mirror_globals();
+      std::lock_guard<std::mutex> lock( g.mutex );
+      const int s = s_state.load();
+      if( s != DEVICE_NEWER ) return;
+      mirror_download( g , s );
+      s_state.store( SYNCED , std::memory_order_release );
+    }
+
+    void DeviceMirror::host_read_slow(const void* ptr)
+    {
+      bool inside = false;
+      const uint8_t* a = reinterpret_cast<const uint8_t*>( ptr );
+      hip_mirror_pool().for_each_range( [&](uint8_t* host, size_t, size_t capacity, uint8_t* &) { if( a >= host && a < host + capacity ) inside = true; } );
+      if( inside ) host_read_slow();
+    }
+
+    bool DeviceMirror::device_acquire(bool write)
+    {
+      const int s0 = s_state.load(std::memory_order_acquire);
+      if( s0 == DEVICE_NEWER || ( s0 == SYNCED && ! write ) ) return true;
+      auto & g = device_mirror_globals();
+      if( ! ( g.enabled && GenericHostAllocator::cuda_enabled() ) ) return false;
+      std::lock_guard<std::mutex> lock( g.mutex );
+      if( g.exiting ) return false;
+      const int s = s_state.load();
+      if( s == HOST_NEWER ) mirror_upload( g , s );
+      else if( s == SYNCED && write && g.check ) mirror_compare( g , "device write" );
+      if( write && s != DEVICE_NEWER )
+      {
+        if( g.check ) mirror_poison( g , false );
+        s_state.store( DEVICE_NEWER , std::memory_order_release );
+      }
+      else if( s == HOST_NEWER )
+      {
+        s_state.store( SYNCED , std::memory_order_release );
+      }
+      return true;
+    }
+
+    uint64_t DeviceMirror::generation()
+    {
+      auto & g = device_mirror_globals();
+      std::lock_guard<std::mutex> lock( g.mutex );
+      return g.generation;
+    }
+
+    std::vector<DeviceMirror::Range> DeviceMirror::ranges()
+    {
+      std::vector<Range> r;
+      hip_mirror_pool().for_each_range( [&r](uint8_t* host, size_t, size_t capacity, uint8_t* & dev)
+        {
+          if( dev != nullptr ) r.push_back( Range{ host , capacity , dev - host } );
+        } );
+      std::sort( r.begin() , r.end() , [](const Range& a, const Range& b)->bool { return a.host < b.host; } );
+      return r;
+    }
+
+    void* DeviceBuffer::reserve(size_t n)
+    {
+      if( n > m_capacity || m_device_ptr == nullptr )
+      {
+        release();
+        const size_t cap = std::max( n + n / 8 , size_t(4096) );
+        ONIKA_CU_CHECK_ERRORS( hipMalloc( &m_device_ptr , cap ) );
+        m_capacity = cap;
+      }
+      invalidate();
+      return m_device_ptr;
+    }
+
+    void DeviceBuffer::upload(const void* host, size_t n, size_t off)
+    {
+      if( n == 0 ) return;
+      if( off + n > m_capacity ) { std::cerr << "DeviceBuffer::upload : out of bounds" << std::endl; std::abort(); }
+      ONIKA_CU_CHECK_ERRORS( hipMemcpy( reinterpret_cast<uint8_t*>(m_device_ptr) + off , host , n , hipMemcpyHostToDevice ) );
+    }
+
+    bool DeviceBuffer::matches(const void* host, size_t n, size_t off) const
+    {
+      if( n == 0 ) return true;
+      if( m_device_ptr == nullptr || off + n > m_capacity ) return false;
+      std::vector<uint8_t> tmp( n );
+      ONIKA_CU_CHECK_ERRORS( hipDeviceSynchronize() );
+      ONIKA_CU_CHECK_ERRORS( hipMemcpy( tmp.data() , reinterpret_cast<const uint8_t*>(m_device_ptr) + off , n , hipMemcpyDeviceToHost ) );
+      return std::memcmp( tmp.data() , host , n ) == 0;
+    }
+
+    void DeviceBuffer::release()
+    {
+      if( m_device_ptr != nullptr ) { (void) hipFree( m_device_ptr ); }
+      m_device_ptr = nullptr;
+      m_capacity = 0;
+      invalidate();
+    }
+
+#   else
+
+    bool DeviceMirror::enabled() { return false; }
+    bool DeviceMirror::check_enabled() { return false; }
+    bool DeviceBuffer::matches(const void*, size_t, size_t) const { return false; }
+    void DeviceMirror::host_write_slow() { s_state.store( HOST_NEWER ); }
+    void DeviceMirror::host_read_slow() {}
+    void DeviceMirror::host_read_slow(const void*) {}
+    bool DeviceMirror::device_acquire(bool) { return false; }
+    uint64_t DeviceMirror::generation() { return 0; }
+    std::vector<DeviceMirror::Range> DeviceMirror::ranges() { return {}; }
+    void* DeviceBuffer::reserve(size_t) { std::cerr << "DeviceBuffer is only available with HIP devices" << std::endl; std::abort(); return nullptr; }
+    void DeviceBuffer::upload(const void*, size_t, size_t) {}
+    void DeviceBuffer::release() { m_device_ptr = nullptr; m_capacity = 0; invalidate(); }
+
 #   endif
 
 #   ifdef ONIKA_CUDA_VERSION
@@ -269,8 +599,7 @@ namespace onika
 
     bool GenericHostAllocator::allocates_gpu_addressable() const
     {
-      const auto pol = get_policy();
-      return pol == HostAllocationPolicy::CUDA_HOST || pol == HostAllocationPolicy::UNIFIED_HOST;
+      return get_policy() != HostAllocationPolicy::MALLOC;
     }
     
     void GenericHostAllocator::set_gpu_addressable_allocation(bool yn )
@@ -278,9 +607,29 @@ namespace onika
       m_alloc_policy = ( yn ? HostAllocationPolicy::CUDA_HOST : HostAllocationPolicy::MALLOC );
     }
 
+    void GenericHostAllocator::set_device_mirrored(bool yn)
+    {
+      // unified memory (APU) needs no device copy : the mirror stays off
+      if( yn && m_alloc_policy == HostAllocationPolicy::CUDA_HOST && DeviceMirror::enabled() && ! s_unified_memory )
+      {
+        m_alloc_policy = HostAllocationPolicy::CUDA_HOST_MIRROR;
+      }
+      else if( ! yn && m_alloc_policy == HostAllocationPolicy::CUDA_HOST_MIRROR )
+      {
+        m_alloc_policy = HostAllocationPolicy::CUDA_HOST;
+      }
+    }
+
+    bool GenericHostAllocator::device_mirrored() const
+    {
+      return get_policy() == HostAllocationPolicy::CUDA_HOST_MIRROR;
+    }
+
 
     MemoryChunkInfo GenericHostAllocator::memory_info( void* ptr , size_t s ) const
     {
+      // the trailer is read from host memory : if this block is device mirrored, its host side must be valid
+      DeviceMirror::host_read( ptr );
       MemoryChunkInfo info;
       info.alloc_base = ptr;
       info.alloc_size = * reinterpret_cast<size_t*>( reinterpret_cast<uint8_t*>(ptr) + s );
@@ -294,8 +643,8 @@ namespace onika
       auto mem_type = info.mem_type();
       unsigned int a = info.alignment();
       unsigned int a2=1; while(a2<a) a2*=2;
-      bool flags_ok = ( mem_type==HostAllocationPolicy::CUDA_HOST || mem_type==HostAllocationPolicy::MALLOC
-                     || mem_type==HostAllocationPolicy::UNIFIED_HOST ) && (a2==a) ;
+      bool flags_ok = ( mem_type==HostAllocationPolicy::CUDA_HOST || mem_type==HostAllocationPolicy::CUDA_HOST_MIRROR
+                     || mem_type==HostAllocationPolicy::MALLOC || mem_type==HostAllocationPolicy::UNIFIED_HOST ) && (a2==a) ;
       if( ! flags_ok )
       {
         std::cerr<<"GenericHostAllocator: memory chunk corrupted\n"<<std::flush;
@@ -309,7 +658,8 @@ namespace onika
     {
       if( ptr == nullptr ) { return true; }
       auto mem_type = memory_info(ptr,s).mem_type();
-      return ( mem_type == HostAllocationPolicy::CUDA_HOST || mem_type == HostAllocationPolicy::UNIFIED_HOST );
+      return ( mem_type == HostAllocationPolicy::CUDA_HOST || mem_type == HostAllocationPolicy::CUDA_HOST_MIRROR
+            || mem_type == HostAllocationPolicy::UNIFIED_HOST );
     }
 
     void GenericHostAllocator::deallocate( void* ptr , size_t s ) const
@@ -342,6 +692,15 @@ namespace onika
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(info.alloc_base) );
 #         else
           std::cerr << "Free memory with type CUDA_HOST but cuda is not available" << std::endl;
+          std::abort();
+#         endif
+          break;
+        case HostAllocationPolicy::CUDA_HOST_MIRROR :
+          if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"CUDA(mirror): free "<<info.size()<<" bytes @"<<info.base_ptr()<<" align="<<info.alignment()<<std::endl; }
+#         if defined(ONIKA_HIP_VERSION)
+          hip_mirror_pool().deallocate( info.alloc_base , s + add_info_size );
+#         else
+          std::cerr << "Free memory with type CUDA_HOST_MIRROR but HIP is not available" << std::endl;
           std::abort();
 #         endif
           break;
@@ -399,6 +758,25 @@ namespace onika
           // lout << "cudaMallocManaged("<<s<<","<<a<<") -> @"<<ptr<<std::endl;
 #         else
           std::cerr << "Cuda is disabled, no support for CUDA_HOST allocation policy"<<std::endl;
+          ptr = nullptr;
+          std::abort();
+#         endif
+        }
+        break;
+
+        case HostAllocationPolicy::CUDA_HOST_MIRROR :
+        {
+#         if defined(ONIKA_HIP_VERSION)
+          ptr = hip_mirror_pool().allocate( s + add_info_size , a );
+          auto pa = reinterpret_cast<uint8_t*>(ptr) - (uint8_t*)nullptr;
+          if( ( pa % a ) != 0 )
+          {
+            std::cerr << "mirrored pool returned a pointer that is not aligned on a "<<a<<" bytes boundary"<<std::endl;
+            std::abort();
+          }
+          if( s_enable_debug_log ) { _Pragma("omp critical(dbg_mesg)") std::cout<<"CUDA(mirror): alloc "<<s + add_info_size<<" ("<<s<<"+"<<add_info_size<<") bytes @"<<ptr<< " , align="<<a<<std::endl; }
+#         else
+          std::cerr << "HIP is disabled, no support for CUDA_HOST_MIRROR allocation policy"<<std::endl;
           ptr = nullptr;
           std::abort();
 #         endif

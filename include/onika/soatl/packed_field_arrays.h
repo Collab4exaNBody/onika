@@ -193,6 +193,8 @@ namespace onika
       virtual bool is_gpu_addressable(void* ptr, size_t n_elements) const =0;
       virtual bool allocates_gpu_addressable() const =0;
       virtual void set_gpu_addressable_allocation(bool) =0;
+      virtual void set_device_mirrored(bool) =0;
+      virtual bool device_mirrored() const =0;
     };
 
     template<class BaseAllocT, size_t Alignment, size_t ChunkSize, class... ids>
@@ -231,6 +233,14 @@ namespace onika
       inline void set_gpu_addressable_allocation(bool yn) override final
       {
         m_alloc.set_gpu_addressable_allocation( yn );
+      }
+      inline void set_device_mirrored(bool yn) override final
+      {
+        m_alloc.set_device_mirrored( yn );
+      }
+      inline bool device_mirrored() const override final
+      {
+        return m_alloc.device_mirrored();
       }
 
       inline BaseAllocT& base_allocator() { return m_alloc; }
