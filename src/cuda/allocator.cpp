@@ -294,7 +294,7 @@ namespace onika
             const bool opt_out = ( e != nullptr && e[0] == '0' );
             g->enabled = ( hip_managed_placement() == HipManagedPlacement::POOL ) && ! opt_out;
             g->check = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_CHECK");
-            g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS");
+            g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS") || env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_VERBOSE");
             g->trace = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE",0);
             g->trace_skip = env_size("ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP",0);
             if( g->enabled ) std::atexit( device_mirror_at_exit );

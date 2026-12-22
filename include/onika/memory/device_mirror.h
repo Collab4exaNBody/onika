@@ -52,7 +52,7 @@ namespace memory
       HOST_NEWER and device_acquire() always returns false.
     ONIKA_HIP_DEVICE_MIRROR_CHECK=1 : each time the state leaves SYNCED, compares the two sides and aborts if they
       differ ; each time one side becomes stale, fills it with a NaN pattern.
-    ONIKA_HIP_DEVICE_MIRROR_STATS=1 : prints the number, volume and time of the copies at exit.
+    ONIKA_HIP_DEVICE_MIRROR_STATS=1 (or ONIKA_HIP_DEVICE_MIRROR_VERBOSE=1) : prints the number, volume and time of the copies at exit.
     ONIKA_HIP_DEVICE_MIRROR_TRACE=N : prints a backtrace for N copies, after skipping ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP.
   */
   struct DeviceMirror
