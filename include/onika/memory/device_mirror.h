@@ -57,6 +57,12 @@ namespace memory
       ONIKA_HIP_DEVICE_MIRROR_GUARD=0 keeps the checks without this page protection.
     ONIKA_HIP_DEVICE_MIRROR_STATS=1 (or ONIKA_HIP_DEVICE_MIRROR_VERBOSE=1) : prints the number, volume and time of the copies at exit.
     ONIKA_HIP_DEVICE_MIRROR_TRACE=N : prints a backtrace for N copies, after skipping ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP.
+    ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY=0 : copies the whole used part of every arena, instead of the parts that hold live
+      blocks, and keeps the device memory of arenas without any live block.
+    ONIKA_HIP_DEVICE_MIRROR_STAGE_MB=N : size of the page-locked buffer the copies go through (default 4), 0 for
+      direct copies between host memory and device memory.
+    ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS=N : test hook, the first N uploads copy whole arenas, so that the next
+      one releases the device memory of the arenas without live blocks (see tests/device_mirror_release.cu).
   */
   struct DeviceMirror
   {

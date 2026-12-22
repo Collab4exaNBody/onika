@@ -147,6 +147,8 @@ namespace onika
         size_t m_unit = PAGE;                                        // block size and alignment granularity
         size_t m_first_arena = 0;                                    // mirrored pool : size of the first arena, the next ones double up to m_arena_size
         bool m_live_only = false;                                    // mirrored pool : copy live chunks only, release the device side of dead arenas
+        size_t m_test_whole_uploads = 0;                             // test hook, see begin_upload
+        bool m_whole_now = false;
 
         HipManagedPool(bool mirror = false) : m_mirror(mirror)
         {
@@ -165,6 +167,7 @@ namespace onika
             m_first_arena = std::min( std::max( m_first_arena , 4 * m_pool_max ) , m_arena_size );
             // ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY=0 gives back copies of the whole used part of every arena
             { const char* lo = std::getenv("ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY"); m_live_only = ! ( lo != nullptr && lo[0] == '0' ); }
+            m_test_whole_uploads = env_size("ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS",0);
           }
         }
 
@@ -343,12 +346,23 @@ namespace onika
           for(auto & lb : m_large) { f( reinterpret_cast<uint8_t*>(lb.first) , lb.second.size , lb.second.size , lb.second.dev ); }
         }
 
+        // Test hook : the first ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS uploads handle every arena as a whole, as if
+        // all its blocks were live. The upload that follows finds the arenas that were given device memory, were
+        // copied, and hold no live block : it exercises the release of their device memory in any run (rank 0 holds
+        // such arenas after it has read the whole system). n_done : uploads made so far.
+        inline void begin_upload(size_t n_done)
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          m_whole_now = ( n_done < m_test_whole_uploads );
+        }
+        inline bool live_only() const { return m_live_only && ! m_whole_now; }
+
         // calls f( capacity , holds live blocks , device base reference ) for every arena and large block
         template<class FuncT>
         inline void for_each_device_side(FuncT f)
         {
           std::lock_guard<std::mutex> lock(m_mutex);
-          for(auto & ar : m_arenas) { f( ar.capacity , ar.used > 0 && ( ! m_live_only || ar.live_bytes > 0 ) , ar.dev ); }
+          for(auto & ar : m_arenas) { f( ar.capacity , ar.used > 0 && ( ! live_only() || ar.live_bytes > 0 ) , ar.dev ); }
           for(auto & lb : m_large) { f( lb.second.size , true , lb.second.dev ); }
         }
 
@@ -362,7 +376,7 @@ namespace onika
           for(auto & ar : m_arenas)
           {
             if( ar.dev == nullptr || ar.used == 0 ) continue;
-            if( ! m_live_only || ar.live.empty() ) { f( ar.base , ar.used , ar.dev ); continue; }
+            if( ! live_only() || ar.live.empty() ) { f( ar.base , ar.used , ar.dev ); continue; }
             const size_t n = ( ar.used + MIRROR_CHUNK - 1 ) / MIRROR_CHUNK;
             auto emit = [&](size_t b, size_t e)
               {
@@ -407,6 +421,67 @@ namespace onika
         return *s_pool;
       }
 
+      inline double mirror_now()
+      {
+        return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+      }
+
+      // Copies between host memory and device memory go through a small page-locked buffer. The first hipMemcpy
+      // from or to a range of ordinary (pageable or managed) host memory makes the runtime lock its pages, which
+      // takes about 1 ms per MB (MI355X, ROCm 7.2), 50 times the copy itself : the first upload was spent there.
+      // A copy to the page-locked buffer and from there to the device runs at 20 GB/s from the first byte.
+      // ONIKA_HIP_DEVICE_MIRROR_STAGE_MB sets the size of the buffer (default 4), 0 gives back direct copies.
+      struct MirrorStage
+      {
+        std::mutex mutex;
+        uint8_t* buf = nullptr;
+        size_t size = 0;
+        bool init = false;
+        size_t n_to_device = 0 , n_to_host = 0 , n_buffers = 0 , bytes_buffers = 0;
+        double t_buffers = 0.0;
+      };
+
+      inline MirrorStage & mirror_stage()
+      {
+        static MirrorStage * s_stage = new MirrorStage();
+        return *s_stage;
+      }
+
+      inline hipError_t mirror_copy(void* dst, const void* src, size_t n, bool to_device)
+      {
+        auto & st = mirror_stage();
+        std::lock_guard<std::mutex> lock( st.mutex );
+        if( ! st.init )
+        {
+          st.init = true;
+          const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR_STAGE_MB");
+          const size_t sz = ( e != nullptr && e[0] == '0' ) ? 0 : ( env_size("ONIKA_HIP_DEVICE_MIRROR_STAGE_MB",4) << 20 );
+          void* p = nullptr;
+          if( sz > 0 && hipHostMalloc( &p , sz ) == hipSuccess && p != nullptr ) { st.buf = reinterpret_cast<uint8_t*>(p); st.size = sz; }
+        }
+        if( to_device ) ++ st.n_to_device; else ++ st.n_to_host;
+        if( st.buf == nullptr ) return hipMemcpy( dst , src , n , to_device ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost );
+        uint8_t* d = reinterpret_cast<uint8_t*>( dst );
+        const uint8_t* s = reinterpret_cast<const uint8_t*>( src );
+        for(size_t off=0 ; off<n ; off+=st.size)
+        {
+          const size_t len = std::min( st.size , n - off );
+          hipError_t err = hipSuccess;
+          if( to_device )
+          {
+            std::memcpy( st.buf , s + off , len );
+            err = hipMemcpy( d + off , st.buf , len , hipMemcpyHostToDevice );
+          }
+          else
+          {
+            err = hipMemcpy( st.buf , s + off , len , hipMemcpyDeviceToHost );
+            if( err == hipSuccess ) std::memcpy( d + off , st.buf , len );
+          }
+          if( err != hipSuccess ) return err;
+        }
+        return hipSuccess;
+      }
+
       struct DeviceMirrorGlobals
       {
         std::mutex mutex;
@@ -427,11 +502,6 @@ namespace onika
         double t_dev_alloc = 0.0 , t_first_upload = 0.0;
         std::vector<uint8_t> scratch;
       };
-
-      inline double mirror_now()
-      {
-        return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
-      }
 
       void device_mirror_at_exit();
 
@@ -573,6 +643,7 @@ namespace onika
         const double t0 = mirror_now();
         mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
         const size_t bytes_before = g.bytes_upload;
+        hip_mirror_pool().begin_upload( g.n_upload );
         hip_mirror_pool().for_each_device_side( [&g](size_t capacity, bool live, uint8_t* & dev)
           {
             if( live && dev == nullptr )
@@ -596,7 +667,7 @@ namespace onika
           } );
         hip_mirror_pool().for_each_live_run( [&g](uint8_t* host, size_t bytes, uint8_t* dev)
           {
-            mirror_cu_ok( g , hipMemcpy( dev , host , bytes , hipMemcpyHostToDevice ) , "hipMemcpy (host to device)" );
+            mirror_cu_ok( g , mirror_copy( dev , host , bytes , true ) , "hipMemcpy (host to device)" );
             g.bytes_upload += bytes;
           } );
         g.bytes_last_upload = g.bytes_upload - bytes_before;
@@ -618,7 +689,7 @@ namespace onika
         hip_mirror_pool().for_each_live_run( [&g](uint8_t* host, size_t used, uint8_t* dev)
           {
             // a part without device counterpart was allocated after the last upload : nothing to bring back
-            mirror_cu_ok( g , hipMemcpy( host , dev , used , hipMemcpyDeviceToHost ) , "hipMemcpy (device to host)" );
+            mirror_cu_ok( g , mirror_copy( host , dev , used , false ) , "hipMemcpy (device to host)" );
             g.bytes_download += used;
           } );
         mirror_cu_ok( g , hipDeviceSynchronize() , "hipDeviceSynchronize" );
@@ -636,7 +707,7 @@ namespace onika
             if( used > 0 )
             {
               if( g.scratch.size() < used ) g.scratch.resize( used );
-              mirror_cu_ok( g , hipMemcpy( g.scratch.data() , dev , used , hipMemcpyDeviceToHost ) , "hipMemcpy (check)" );
+              mirror_cu_ok( g , mirror_copy( g.scratch.data() , dev , used , false ) , "hipMemcpy (check)" );
               if( std::memcmp( g.scratch.data() , host , used ) != 0 )
               {
                 size_t first = 0; while( g.scratch[first] == host[first] ) ++ first;
@@ -688,6 +759,14 @@ namespace onika
                        , int(getpid()) , g.bytes_first_upload/1048576.0 , g.bytes_live_first_upload/1048576.0 , g.bytes_last_upload/1048576.0 , g.bytes_live_last_upload/1048576.0
                        , g.n_dev_free , g.bytes_dev_free/1048576.0 , ( g.bytes_dev_alloc - g.bytes_dev_free )/1048576.0 );
           std::cerr << line << std::flush;
+          {
+            auto & st = mirror_stage();
+            char how[64];
+            if( st.buf != nullptr ) std::snprintf( how , sizeof(how) , "through a %zu MB page-locked buffer" , st.size >> 20 ); else std::snprintf( how , sizeof(how) , "direct" );
+            std::snprintf( line , sizeof(line) , "onika device mirror copies [pid %d] : %s , %zu host to device , %zu device to host , %zu device buffer uploads %.1f MB %.1f ms\n"
+                         , int(getpid()) , how , st.n_to_device , st.n_to_host , st.n_buffers , st.bytes_buffers/1048576.0 , st.t_buffers*1e3 );
+            std::cerr << line << std::flush;
+          }
           if( g.n_guard > 0 || g.check )
           {
             std::snprintf( line , sizeof(line) , "onika device mirror guard [pid %d] : %s , host side made inaccessible %zu times , up to %zu pages\n" , int(getpid()) , g.guard ? "on" : "off" , g.n_guard , g.guard_pages );
@@ -803,7 +882,13 @@ namespace onika
     {
       if( n == 0 ) return;
       if( off + n > m_capacity ) { std::cerr << "DeviceBuffer::upload : out of bounds" << std::endl; std::abort(); }
-      ONIKA_CU_CHECK_ERRORS( hipMemcpy( reinterpret_cast<uint8_t*>(m_device_ptr) + off , host , n , hipMemcpyHostToDevice ) );
+      const double t0 = mirror_now();
+      ONIKA_CU_CHECK_ERRORS( mirror_copy( reinterpret_cast<uint8_t*>(m_device_ptr) + off , host , n , true ) );
+      auto & st = mirror_stage();
+      std::lock_guard<std::mutex> lock( st.mutex );
+      ++ st.n_buffers;
+      st.bytes_buffers += n;
+      st.t_buffers += mirror_now() - t0;
     }
 
     bool DeviceBuffer::matches(const void* host, size_t n, size_t off) const
@@ -812,7 +897,7 @@ namespace onika
       if( m_device_ptr == nullptr || off + n > m_capacity ) return false;
       std::vector<uint8_t> tmp( n );
       ONIKA_CU_CHECK_ERRORS( hipDeviceSynchronize() );
-      ONIKA_CU_CHECK_ERRORS( hipMemcpy( tmp.data() , reinterpret_cast<const uint8_t*>(m_device_ptr) + off , n , hipMemcpyDeviceToHost ) );
+      ONIKA_CU_CHECK_ERRORS( mirror_copy( tmp.data() , reinterpret_cast<const uint8_t*>(m_device_ptr) + off , n , false ) );
       return std::memcmp( tmp.data() , host , n ) == 0;
     }
 
