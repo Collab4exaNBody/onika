@@ -113,8 +113,11 @@ namespace onika
       struct HipManagedPool
       {
         // Pooled blocks start on a page and span whole pages, as blocks obtained from hipMallocManaged do : two blocks
-        // never share a page.
+        // never share a page. Blocks of the mirrored pool are packed instead (m_unit bytes granularity) : kernels use
+        // their device counterpart, and the two sides are kept consistent with copies of the used part of the arenas,
+        // which must then hold as little padding as possible (a grid cell is often much smaller than a page).
         static inline constexpr size_t PAGE = 4096;
+        static inline constexpr size_t MIRROR_UNIT = 64;
 
         struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; uint8_t* dev = nullptr; };
         struct Large { size_t size = 0; uint8_t* dev = nullptr; };
@@ -128,20 +131,28 @@ namespace onika
         size_t m_pool_max = 0;
         bool m_zero = false;
         const bool m_mirror = false;                                 // blocks have a device memory counterpart (see device_mirror.h)
+        size_t m_unit = PAGE;                                        // block size and alignment granularity
 
         HipManagedPool(bool mirror = false) : m_mirror(mirror)
         {
           m_arena_size = ( ( env_size("ONIKA_HIP_MANAGED_ARENA_MB",256) << 20 ) / PAGE ) * PAGE;
           m_pool_max = std::min( env_size("ONIKA_HIP_MANAGED_POOL_MAX_KB",4096) << 10 , m_arena_size / 4 );
           m_zero = env_is_set_true("ONIKA_HIP_MANAGED_POOL_ZERO");
+          if( m_mirror )
+          {
+            // ONIKA_HIP_DEVICE_MIRROR_BLOCK_BYTES=4096 gives back page granular blocks
+            const size_t u = env_size("ONIKA_HIP_DEVICE_MIRROR_BLOCK_BYTES",MIRROR_UNIT);
+            m_unit = MIRROR_UNIT;
+            while( m_unit < u && m_unit < PAGE ) m_unit *= 2;
+          }
         }
 
-        // block size served for a request of n bytes : whole pages, 8 sizes per power of two above 8 pages
-        static inline size_t block_size(size_t n)
+        // block size served for a request of n bytes : whole units (pages, unless mirrored), 8 sizes per power of two above 8 units
+        inline size_t block_size(size_t n) const
         {
-          if( n < PAGE ) n = PAGE;
-          size_t step = PAGE;
-          if( n > 8 * PAGE )
+          if( n < m_unit ) n = m_unit;
+          size_t step = m_unit;
+          if( n > 8 * m_unit )
           {
             const int b = 63 - __builtin_clzll( static_cast<unsigned long long>( n - 1 ) ); // 2^b < n <= 2^(b+1)
             step = size_t(1) << ( b - 3 );
@@ -180,6 +191,7 @@ namespace onika
           // the block and its trailer are written by the host
           if( m_mirror ) DeviceMirror::host_write();
           if( a > PAGE ) return allocate_large(n);
+          if( a == 0 ) a = 1;
           const size_t bsize = block_size(n);
           if( bsize > m_pool_max ) return allocate_large(n);
 
@@ -187,7 +199,16 @@ namespace onika
           {
             std::lock_guard<std::mutex> lock(m_mutex);
             auto & fl = m_free[bsize];
-            if( ! fl.empty() ) { recycled = fl.back(); fl.pop_back(); }
+            // blocks are aligned on a unit at least, a block released by a request with a smaller alignment may not fit
+            for(size_t i=fl.size() , tries=0 ; i>0 && tries<8 && recycled==nullptr ; i-- , tries++)
+            {
+              if( ( ( reinterpret_cast<uint8_t*>(fl[i-1]) - (uint8_t*)nullptr ) % a ) == 0 )
+              {
+                recycled = fl[i-1];
+                fl[i-1] = fl.back();
+                fl.pop_back();
+              }
+            }
           }
           if( recycled != nullptr )
           {
@@ -200,10 +221,12 @@ namespace onika
           if( m_current >= 0 )
           {
             Arena & ar = m_arenas[m_current];
-            if( ar.used + bsize <= ar.capacity )
+            const size_t al = std::max( a , m_unit );
+            const size_t off = ( ( ar.used + al - 1 ) / al ) * al;
+            if( off + bsize <= ar.capacity )
             {
-              void* ptr = ar.base + ar.used;
-              ar.used += bsize;
+              void* ptr = ar.base + off;
+              ar.used = off + bsize;
               return ptr;
             }
           }
