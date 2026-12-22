@@ -66,13 +66,12 @@ namespace memory
     ONIKA_HIP_DEVICE_MIRROR_TRACE=N : prints a backtrace for N copies, after skipping ONIKA_HIP_DEVICE_MIRROR_TRACE_SKIP.
     ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY=0 : copies the whole used part of every arena, instead of the parts that hold live
       blocks, and keeps the device memory of arenas without any live block.
-    ONIKA_HIP_DEVICE_MIRROR_STAGE_MB=N : size of the page-locked buffer the copies go through (default 4), 0 for
-      direct copies between host memory and device memory.
-    ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS=N : the copies of the mirrored memory go through this buffer for the first N
-      uploads (default 4) and are direct afterwards, 0 = always through the buffer.
-    Diagnostics on the first touch of the host pages of the arenas, off by default (no gain measured) :
-      ONIKA_HIP_DEVICE_MIRROR_PREFAULT=N : N threads touch every page of an arena when it is created.
-      ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE=1 : madvise(MADV_HUGEPAGE) on the 2 MB aligned part of every new arena.
+    Copies of the mirrored memory : direct between host and device memory when HSA_XNACK is 0 or not set ; with
+      HSA_XNACK=1, where the first direct copy of a range costs about 1 ms per MB, through a small page-locked buffer
+      for the first 4 uploads and direct afterwards. The mode in use is printed with the statistics.
+    ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS=N : overrides this, the copies go through the buffer for the first N uploads
+      and are direct afterwards, 0 = always through the buffer.
+    ONIKA_HIP_DEVICE_MIRROR_STAGE_MB=N : size of the page-locked buffer (default 4), 0 makes every copy direct.
     ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS=N : test hook, the first N uploads copy whole arenas, so that the next
       one releases the device memory of the arenas without live blocks (see tests/device_mirror_release.cu).
     ONIKA_HIP_DEVICE_MIRROR_TEST_CORRUPT=uN | dN : test hook, flips one bit of the device side right after upload N, or

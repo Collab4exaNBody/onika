@@ -154,10 +154,7 @@ namespace onika
         size_t m_first_arena = 0;                                    // mirrored pool : size of the first arena, the next ones double up to m_arena_size
         bool m_live_only = false;                                    // mirrored pool : copy live chunks only, release the device side of dead arenas
         size_t m_test_whole_uploads = 0;                             // test hook, see begin_upload
-        size_t m_prefault = 0;                                       // mirrored pool : threads that touch the pages of a new arena, 0 = none
-        bool m_hugepage = false;                                     // mirrored pool : madvise(MADV_HUGEPAGE) on new arenas
-        double m_t_arena = 0.0 , m_t_prefault = 0.0;                 // time spent in the creation of arenas, pre-fault included
-        int m_hugepage_errors = 0;
+        double m_t_arena = 0.0;                                      // time spent in the creation of arenas
         bool m_whole_now = false;
 
         HipManagedPool(bool mirror = false) : m_mirror(mirror)
@@ -179,8 +176,6 @@ namespace onika
             { const char* lo = std::getenv("ONIKA_HIP_DEVICE_MIRROR_LIVE_ONLY"); m_live_only = ! ( lo != nullptr && lo[0] == '0' ); }
             m_test_whole_uploads = env_size("ONIKA_HIP_DEVICE_MIRROR_TEST_WHOLE_UPLOADS",0);
             // experiments on the cost of the first touch of the host pages of an arena, all off by default
-            m_prefault = std::min( env_size("ONIKA_HIP_DEVICE_MIRROR_PREFAULT",0) , size_t(64) );
-            m_hugepage = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_HUGEPAGE");
           }
         }
 
@@ -310,7 +305,6 @@ namespace onika
           }
           void* base = nullptr;
           const double t_arena0 = mirror_now();
-          static constexpr size_t HUGE = size_t(2) << 20;
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &base, arena_size ) );
           if( base == nullptr ) return nullptr;
           if( ( ( reinterpret_cast<uint8_t*>(base) - (uint8_t*)nullptr ) % PAGE ) != 0 )
@@ -319,31 +313,6 @@ namespace onika
             std::abort();
           }
           hip_managed_advise( base , arena_size , true );
-          if( m_mirror && m_hugepage )
-          {
-            uint8_t* b = reinterpret_cast<uint8_t*>( base );
-            const size_t head = ( HUGE - ( size_t( b - (uint8_t*)nullptr ) % HUGE ) ) % HUGE;
-            if( arena_size >= head + HUGE )
-            {
-              if( madvise( b + head , ( ( arena_size - head ) / HUGE ) * HUGE , MADV_HUGEPAGE ) != 0 ) ++ m_hugepage_errors;
-            }
-          }
-          if( m_mirror && m_prefault > 0 )
-          {
-            // a new arena holds zeros, or what the runtime put there : every page is read and written back
-            const double t0 = mirror_now();
-            const size_t n_pages = arena_size / PAGE;
-            auto touch = [base,n_pages](size_t t, size_t nt)
-              {
-                volatile uint8_t* q = reinterpret_cast<uint8_t*>( base );
-                for(size_t i=(n_pages*t)/nt ; i<(n_pages*(t+1))/nt ; i++) { q[i*PAGE] = q[i*PAGE]; }
-              };
-            std::vector<std::thread> threads;
-            for(size_t t=1 ; t<m_prefault ; t++) threads.emplace_back( touch , t , m_prefault );
-            touch( 0 , m_prefault );
-            for(auto & th : threads) th.join();
-            m_t_prefault += mirror_now() - t0;
-          }
           m_t_arena += mirror_now() - t_arena0;
           Arena ar { reinterpret_cast<uint8_t*>(base) , arena_size , bsize };
           account( ar , base , bsize , true );
@@ -401,9 +370,7 @@ namespace onika
         inline void arena_stats(char* line, size_t n)
         {
           std::lock_guard<std::mutex> lock(m_mutex);
-          std::snprintf( line , n , "%zu arenas created in %.1f ms , %s , pre-fault %zu threads %.1f ms , huge pages %s"
-                       , m_arenas.size() , m_t_arena*1e3 , "managed memory" , m_prefault , m_t_prefault*1e3
-                       , m_hugepage ? ( m_hugepage_errors == 0 ? "advised" : "advised, madvise failed" ) : "not advised" );
+          std::snprintf( line , n , "%zu arenas of managed memory created in %.1f ms" , m_arenas.size() , m_t_arena*1e3 );
         }
 
         // calls f( capacity , holds live blocks , device base reference ) for every arena and large block
@@ -470,15 +437,19 @@ namespace onika
         return *s_pool;
       }
 
-      // Copies between host memory and device memory go through a small page-locked buffer. The first hipMemcpy
-      // from or to a range of ordinary (pageable or managed) host memory makes the runtime lock its pages, which
-      // takes about 1 ms per MB (MI355X, ROCm 7.2), 50 times the copy itself : the first upload was spent there.
-      // A copy to the page-locked buffer and from there to the device runs at 20 GB/s from the first byte
-      // (10 GB/s from the device), a direct copy at 50 GB/s (25 to 40 from the device) once the pages are locked.
-      // The copies of the arenas therefore go through the buffer for the first ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS
-      // uploads (default 4, 0 = always), and are direct afterwards : a short run never pays for the locking, a long
-      // run pays it once and gets the fastest copies. DeviceBuffer uploads always go through the buffer.
-      // ONIKA_HIP_DEVICE_MIRROR_STAGE_MB sets the size of the buffer (default 4), 0 gives back direct copies.
+      // Copies between host memory and device memory, and HSA_XNACK.
+      // With HSA_XNACK=1 the first hipMemcpy from or to a range of the arenas (managed memory) costs about 1 ms per MB
+      // (MI355X, ROCm 7.2), 50 times the copy itself, and the first upload was spent there. With HSA_XNACK=0 or unset
+      // this cost does not exist : a direct copy of 462 MB takes 27 ms the first time.
+      // A copy through a small page-locked buffer runs at 20 GB/s from the first byte (10 GB/s from the device) in
+      // both cases, a direct copy at 50 GB/s (25 to 40 from the device) once the first one is paid.
+      // The copies of the arenas are therefore
+      //   - direct when HSA_XNACK is 0 or not set,
+      //   - through the buffer for the first 4 uploads, direct afterwards, when HSA_XNACK=1 : a short run never pays
+      //     the first direct copy, a long run pays it once and gets the fastest copies.
+      // ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS=N overrides this : through the buffer for the first N uploads, 0 = always.
+      // DeviceBuffer uploads and the copies of the checks, whose host side is ordinary memory, always go through the
+      // buffer. ONIKA_HIP_DEVICE_MIRROR_STAGE_MB sets its size (default 4), 0 makes every copy direct.
       struct MirrorStage
       {
         std::mutex mutex;
@@ -486,6 +457,9 @@ namespace onika
         size_t size = 0;
         bool init = false;
         size_t stage_uploads = 4;   // arena copies are direct from this upload on, 0 = never
+        bool direct_from_start = false; // arena copies are always direct
+        bool xnack = false;         // HSA_XNACK is set and not 0
+        bool stage_uploads_set = false;
         bool arena_direct = false;
         size_t n_arena_direct = 0;
         size_t n_to_device = 0 , n_to_host = 0 , n_buffers = 0 , bytes_buffers = 0;
@@ -503,8 +477,15 @@ namespace onika
         if( ! st.init )
         {
           st.init = true;
+          { const char* x = std::getenv("HSA_XNACK"); st.xnack = ( x != nullptr && std::atoi(x) != 0 ); }
           st.stage_uploads = env_size("ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS",4);
-          { const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS"); if( e != nullptr && e[0] == '0' ) st.stage_uploads = 0; }
+          {
+            const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS");
+            st.stage_uploads_set = ( e != nullptr && e[0] != '\0' );
+            if( st.stage_uploads_set && e[0] == '0' ) st.stage_uploads = 0;
+            if( ! st.stage_uploads_set && ! st.xnack ) st.direct_from_start = true;
+          }
+          st.arena_direct = st.direct_from_start;
           const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR_STAGE_MB");
           const size_t sz = ( e != nullptr && e[0] == '0' ) ? 0 : ( env_size("ONIKA_HIP_DEVICE_MIRROR_STAGE_MB",4) << 20 );
           void* p = nullptr;
@@ -518,7 +499,7 @@ namespace onika
         auto & st = mirror_stage();
         std::lock_guard<std::mutex> lock( st.mutex );
         mirror_stage_init( st );
-        st.arena_direct = ( st.stage_uploads > 0 && n_done >= st.stage_uploads );
+        st.arena_direct = st.direct_from_start || ( st.stage_uploads > 0 && n_done >= st.stage_uploads );
       }
 
       // arena : the host side belongs to an arena of the mirrored pool
@@ -883,10 +864,12 @@ namespace onika
           }
           {
             auto & st = mirror_stage();
-            char how[128];
-            if( st.buf == nullptr ) std::snprintf( how , sizeof(how) , "direct" );
-            else if( st.stage_uploads == 0 ) std::snprintf( how , sizeof(how) , "through a %zu MB page-locked buffer" , st.size >> 20 );
-            else std::snprintf( how , sizeof(how) , "through a %zu MB page-locked buffer for %zu uploads then direct (%zu direct)" , st.size >> 20 , st.stage_uploads , st.n_arena_direct );
+            char how[256];
+            const char* why = st.stage_uploads_set ? "ONIKA_HIP_DEVICE_MIRROR_STAGE_UPLOADS" : ( st.xnack ? "HSA_XNACK=1" : "HSA_XNACK off" );
+            if( st.buf == nullptr ) std::snprintf( how , sizeof(how) , "all direct (ONIKA_HIP_DEVICE_MIRROR_STAGE_MB=0)" );
+            else if( st.direct_from_start ) std::snprintf( how , sizeof(how) , "arenas direct (%s, %zu direct) , the others through a %zu MB page-locked buffer" , why , st.n_arena_direct , st.size >> 20 );
+            else if( st.stage_uploads == 0 ) std::snprintf( how , sizeof(how) , "all through a %zu MB page-locked buffer (%s)" , st.size >> 20 , why );
+            else std::snprintf( how , sizeof(how) , "arenas through a %zu MB page-locked buffer for %zu uploads then direct (%s, %zu direct) , the others through the buffer" , st.size >> 20 , st.stage_uploads , why , st.n_arena_direct );
             std::snprintf( line , sizeof(line) , "onika device mirror copies [pid %d] : %s , %zu host to device , %zu device to host , %zu device buffer uploads %.1f MB %.1f ms\n"
                          , int(getpid()) , how , st.n_to_device , st.n_to_host , st.n_buffers , st.bytes_buffers/1048576.0 , st.t_buffers*1e3 );
             std::cerr << line << std::flush;
