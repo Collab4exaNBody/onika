@@ -251,6 +251,7 @@ namespace onika { namespace scg
 
     // access GPUExecution context for this operator
     void set_gpu_enabled(bool en);
+    inline bool gpu_enabled() const { return m_gpu_execution_allowed; }
     // Warning! : this methods has a wrong name, for backward compatibility purposes
 
     void set_gpu_profile_start_stop(bool onOff);

@@ -53,6 +53,23 @@ namespace onika
       OMPScheduling omp_scheduling = ONIKA_BLKPARFOR_OMPSCHED_DEFAULT;
     };
 
+    /*
+     * Tells if block_parallel_for will run functor type FuncT on the GPU with this execution context and these options.
+     * Lets a caller choose, before it builds the functor, between host and device addresses of its data.
+     */
+    template<class FuncT>
+    static inline bool block_parallel_for_gpu_exec( const ParallelExecutionContext * pec , const BlockParallelForOptions& opts = BlockParallelForOptions{} )
+    {
+      if constexpr ( functor_gpu_support_v<FuncT> )
+      {
+        return opts.enable_gpu && pec != nullptr && pec->m_cuda_ctx != nullptr && pec->m_cuda_ctx->has_devices();
+      }
+      else
+      {
+        return false;
+      }
+    }
+
     template< class FuncT , unsigned int ND, unsigned int ElemND, class ElementListT>
     static inline
     ParallelExecutionWrapper
@@ -84,9 +101,7 @@ namespace onika
       bool allow_cuda_exec = false ;
       if constexpr ( functor_gpu_support_v<FuncT> )
       {
-        allow_cuda_exec = opts.enable_gpu ;
-        if( allow_cuda_exec ) allow_cuda_exec = ( pec->m_cuda_ctx != nullptr );
-        if( allow_cuda_exec ) allow_cuda_exec = pec->m_cuda_ctx->has_devices();
+        allow_cuda_exec = block_parallel_for_gpu_exec<FuncT>( pec , opts );
         if( allow_cuda_exec )
         {
           pec->m_execution_target = ParallelExecutionContext::EXECUTION_TARGET_CUDA;

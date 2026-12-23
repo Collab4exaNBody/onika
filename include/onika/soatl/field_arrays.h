@@ -394,6 +394,19 @@ namespace onika
       ONIKA_HOST_DEVICE_FUNC inline void* storage_ptr() const { return m_field_arrays.p[0]; }
 
       // !!!
+      // Shifts every stored pointer by delta bytes. Only meant for a bitwise copy of this object that describes
+      // the same arrays in another address space (device memory image), never for the object that owns the storage.
+      // !!!
+      inline void unsafe_shift_storage( ptrdiff_t delta )
+      {
+        if( m_field_arrays.p[0] == nullptr ) return;
+        for(size_t i=0;i<NbStoredPointers;i++)
+        {
+          m_field_arrays.p[i] = static_cast<uint8_t*>( m_field_arrays.p[i] ) + delta;
+        }
+      }
+
+      // !!!
       // Dangerous, use only just before calling shrink_to_fit
       // !!!
       template<class Allocator = DefaultAllocator>
