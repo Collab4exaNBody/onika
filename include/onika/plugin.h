@@ -27,11 +27,17 @@ under the License.
 namespace onika
 {
 
+  // plugin data base generation: starts recording the items registered by the plugins loaded from now on.
+  // With an empty file name, nothing is recorded (several processes: only one of them records and writes the file)
   void generate_plugin_db( const std::string& filename );
+  // writes the recorded items at once and stops recording. returns false if the file could not be written.
+  // The file is written under a temporary name, then renamed: other processes never see an incomplete file
+  bool write_plugin_db();
   void plugin_db_register( const std::string& itemCategory, const std::string& itemName );
 
   using PluginDBMap = std::map< std::string , std::map< std::string, std::vector<std::string> > >;
   void read_plugin_db( const std::string& filename );
+  void set_plugin_db_content( const std::string& text ); // same, from the content of the file
   const PluginDBMap * get_plugin_db();
   const std::set<std::string>& get_plugin_db_files();
   void check_load_plugins_for( const std::string& itemCategory, const std::string& itemName );

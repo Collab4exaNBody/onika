@@ -19,8 +19,11 @@ under the License.
 
 #include <onika/app/api.h>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <fenv.h>
 #include <cstdlib>
+#include <mpi.h>
 
 #include "tinyexpr.h" // for te_random_seed function
 
@@ -673,18 +676,36 @@ namespace onika
         configuration.plugin_db = "plugins.db";
       }
 
+      // only the first process checks, reads and writes the plugin DB: thousands of file accesses if all of them do
+      int mpi_init = 0 , rank = 0 , nprocs = 1;
+      MPI_Initialized( &mpi_init );
+      if( mpi_init ) { MPI_Comm_rank( MPI_COMM_WORLD , &rank ); MPI_Comm_size( MPI_COMM_WORLD , &nprocs ); }
+
+      // needed by all processes: also associates plugin files with their namespace
+      const auto available_plugin_files = plugin_files_from_search_directories(plugin_search_dirs());
+
       // configure plugin DB generation if requested (or the data base cannot be found)
-      if( std::filesystem::status(configuration.plugin_db).type() == std::filesystem::file_type::not_found )
+      std::string db_text;
+      if( rank != 0 )
+      {
+        // decided by the first process
+      }
+      else if( std::filesystem::status(configuration.plugin_db).type() == std::filesystem::file_type::not_found )
       {
         configuration.generate_plugins_db = true;
       }
       else
       {
         if( ! quiet_plugin_register() ) lout << "* check plugin DB against search path ..." << std::endl;
-        onika::read_plugin_db( configuration.plugin_db );
+        {
+          std::ifstream fin( configuration.plugin_db );
+          std::ostringstream oss;
+          if( fin ) oss << fin.rdbuf();
+          db_text = oss.str();
+        }
+        onika::set_plugin_db_content( db_text );
         auto db_time = std::filesystem::last_write_time(configuration.plugin_db);
         const auto& plugin_files_scanned = get_plugin_db_files();
-        auto available_plugin_files = plugin_files_from_search_directories(plugin_search_dirs());
         for(const auto& pf:available_plugin_files)
         {
           if( plugin_files_scanned.find(pf) == plugin_files_scanned.end() )
@@ -703,6 +724,18 @@ namespace onika
         }
       }
 
+      if( nprocs > 1 )
+      {
+        // -1: generate, else size of the DB content
+        long long db_size = configuration.generate_plugins_db ? -1 : static_cast<long long>( db_text.size() );
+        MPI_Bcast( &db_size , 1 , MPI_LONG_LONG , 0 , MPI_COMM_WORLD );
+        configuration.generate_plugins_db = ( db_size < 0 );
+        if( db_size > 0 )
+        {
+          db_text.resize( db_size );
+          MPI_Bcast( db_text.data() , static_cast<int>(db_size) , MPI_CHAR , 0 , MPI_COMM_WORLD );
+        }
+      }
 
       if( ! quiet_plugin_register() )
       {
@@ -716,13 +749,17 @@ namespace onika
       if( configuration.generate_plugins_db )
       {
         if( ! quiet_plugin_register() ) lout << "* scan for plugins ..." << std::endl;
-        onika::generate_plugin_db( configuration.plugin_db );
-        onika::load_plugins();
+        onika::generate_plugin_db( rank == 0 ? configuration.plugin_db : std::string() );
+        onika::load_plugins( available_plugin_files );
+        if( ! onika::write_plugin_db() )
+        {
+          lerr << "Warning: could not write plugin DB '"<<configuration.plugin_db<<"', plugins will be scanned again at next start" << std::endl;
+        }
       }
       else
       {
         if( ! quiet_plugin_register() ) lout << "* read plugins DB ..." << std::endl;
-        onika::read_plugin_db( configuration.plugin_db );
+        onika::set_plugin_db_content( db_text );
       }
 
       if( ! quiet_plugin_register() ) lout << "=================================" << std::endl << std::endl;
