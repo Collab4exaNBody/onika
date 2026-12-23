@@ -24,7 +24,9 @@ under the License.
 #include <onika/parallel/parallel_execution_debug.h>
 #include <omp.h>
 
+#include <algorithm>
 #include <condition_variable>
+#include <limits>
 
 namespace onika
 {
@@ -180,6 +182,14 @@ namespace onika
           onikaInt3_t block_offset = { m_parallel_space.m_start[0], 0, 0 };
           if constexpr ( ND >= 2 ) block_offset.y = m_parallel_space.m_start[1];
           if constexpr ( ND >= 3 ) block_offset.z =  m_parallel_space.m_start[2];
+          if constexpr ( ND == 1 )
+          {
+            // block indices are 32 bits wide in the kernels
+            if( m_parallel_space.m_start[0] < 0 || m_parallel_space.m_end[0] > ssize_t(std::numeric_limits<unsigned int>::max()) )
+            {
+              fatal_error() << "GPU parallel range ["<<m_parallel_space.m_start[0]<<";"<<m_parallel_space.m_end[0]<<"[ does not fit in 32 bits block indices" << std::endl;
+            }
+          }
           if( pec->m_grid_size.x > 0 )
           {
             if constexpr ( ND == 1 )
@@ -193,9 +203,20 @@ namespace onika
           }
           else
           {
+            // empty range: nothing to launch, as with OpenMP (a grid with a null dimension is an error)
+            for(unsigned int d=0; d<ND; d++) if( m_parallel_space.m_end[d] <= m_parallel_space.m_start[d] ) return;
             if constexpr ( ND == 1 )
             {
-              ONIKA_CU_LAUNCH_KERNEL(N,pec->m_block_size.x,0,pes->m_cu_stream, block_parallel_for_gpu_kernel_regulargrid, m_parallel_space.m_elements, m_func, block_offset.x );
+              // A launch is limited to 2^32-1 threads (see gpu_max_launch_blocks): larger ranges are split in several launches,
+              // executed one after the other in the same stream. Each block still processes the same element.
+              // Within the functor, ONIKA_CU_BLOCK_IDX restarts from 0 at each launch.
+              const size_t max_blocks = ParallelExecutionContext::gpu_max_launch_blocks( pec->m_block_size.x );
+              for(size_t first=0; first<N; first+=max_blocks)
+              {
+                const size_t n_blocks = std::min( max_blocks , N - first );
+                const unsigned int launch_start = m_parallel_space.m_start[0] + first;
+                ONIKA_CU_LAUNCH_KERNEL(n_blocks,pec->m_block_size.x,0,pes->m_cu_stream, block_parallel_for_gpu_kernel_regulargrid, m_parallel_space.m_elements, m_func, launch_start );
+              }
             }
             else if constexpr ( ND > 1 )
             {
@@ -204,6 +225,14 @@ namespace onika
                                            , static_cast<unsigned int>( m_parallel_space.m_end[1] - m_parallel_space.m_start[1] )
                                            , 1 };
               if constexpr ( ND >= 3 ) exec_grid_size.z = static_cast<unsigned int>( m_parallel_space.m_end[2] - m_parallel_space.m_start[2] );
+              // the limit applies to each dimension. not split: 2D/3D ranges are grids of cells, far below it
+              if( exec_grid_size.x > ParallelExecutionContext::gpu_max_launch_blocks( pec->m_block_size.x )
+               || exec_grid_size.y > ParallelExecutionContext::gpu_max_launch_blocks( pec->m_block_size.y , false )
+               || exec_grid_size.z > ParallelExecutionContext::gpu_max_launch_blocks( pec->m_block_size.z , false ) )
+              {
+                fatal_error() << "GPU launch too large: grid=("<<exec_grid_size.x<<","<<exec_grid_size.y<<","<<exec_grid_size.z<<") , block=("
+                              <<pec->m_block_size.x<<","<<pec->m_block_size.y<<","<<pec->m_block_size.z<<")" << std::endl;
+              }
               //lout << "Kernel execute grid=("<<exec_grid_size.x<<","<<exec_grid_size.y<<","<<exec_grid_size.z<<") , block=("<<pec->m_block_size.x<<","<<pec->m_block_size.y<<","<<pec->m_block_size.z<<")" << std::endl;
               ONIKA_CU_LAUNCH_KERNEL(exec_grid_size , pec->m_block_size , 0 , pes->m_cu_stream , block_parallel_for_gpu_kernel_regulargrid_3D, m_func, block_offset );
             }

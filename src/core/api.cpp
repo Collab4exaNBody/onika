@@ -638,6 +638,11 @@ namespace onika
       onika::parallel::ParallelExecutionContext::s_gpu_sm_mult    = configuration.onika.gpu_sm_mult;
       onika::parallel::ParallelExecutionContext::s_gpu_sm_add     = configuration.onika.gpu_sm_add;
       onika::parallel::ParallelExecutionContext::s_gpu_block_size = configuration.onika.gpu_block_size;
+      if( configuration.onika.gpu_max_launch_threads > 0 )
+      {
+        onika::parallel::ParallelExecutionContext::s_gpu_max_launch_threads =
+          std::min( size_t(configuration.onika.gpu_max_launch_threads) , onika::parallel::ParallelExecutionContext::GPU_MAX_LAUNCH_THREADS );
+      }
       if( ! configuration.onika.gpu_block_dims.empty() )
       {
         const size_t sz = configuration.onika.gpu_block_dims.size();

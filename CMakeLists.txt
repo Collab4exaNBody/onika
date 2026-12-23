@@ -686,6 +686,9 @@ if(ONIKA_ENABLE_TESTS)
   set_tests_properties(onika_test_slot_free_resource PROPERTIES ENVIRONMENT
     "ONIKA_CONFIG_PATH=${PROJECT_SOURCE_DIR}/data/config;ONIKA_PLUGIN_PATH=${PROJECT_BINARY_DIR}/plugins")
 
+  # 1D, 2D and 3D GPU launches; 1D kernels with more threads than a launch can hold (2^32-1) are split in several launches
+  onika_add_test(gpu_launch_split ${CMAKE_CURRENT_BINARY_DIR}/gpu_launch_split)
+
   option(SOATL_ENABLE_BENCHMARKS "SOATL benchmarks" ON)
   if(SOATL_ENABLE_BENCHMARKS)
     set(SOATL_BENCHMARKS_SIZE 10000000 CACHE STRING "SOATL benchmarks number of elements")

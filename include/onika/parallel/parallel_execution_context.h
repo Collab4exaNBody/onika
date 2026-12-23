@@ -30,6 +30,9 @@ under the License.
 #include <onika/parallel/constants.h>
 #include <onika/flat_tuple.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 
 namespace onika
@@ -200,6 +203,7 @@ namespace onika
       static int s_gpu_sm_add;  // if -1, s_parallel_task_core_add is used instead
       static int s_gpu_block_size;
       static onikaDim3_t s_gpu_block_dims;
+      static size_t s_gpu_max_launch_threads; // 1D launches with more threads are split
 
       static inline int parallel_task_core_mult() { return s_parallel_task_core_mult; }
       static inline int parallel_task_core_add() { return s_parallel_task_core_add; }
@@ -207,6 +211,21 @@ namespace onika
       static inline int gpu_sm_add() { return ( s_gpu_sm_add >= 0 ) ? s_gpu_sm_add : parallel_task_core_add() ; }
       static inline int gpu_block_size() { return  s_gpu_block_size; }
       static inline onikaDim3_t gpu_block_dims() { return  s_gpu_block_dims; }
+
+      // Maximum number of blocks in one dimension of a GPU launch. HIP: blocks x threads per block must fit in 32 bits;
+      // nothing reports a larger launch, the results are wrong (seen on MI355X). Cuda and HIP: at most 2^31-1 blocks,
+      // Cuda: at most 65535 blocks in the y and z dimensions.
+      static inline constexpr size_t GPU_MAX_LAUNCH_THREADS = std::numeric_limits<uint32_t>::max();
+#     ifdef ONIKA_HIP_VERSION
+      static inline constexpr size_t GPU_MAX_LAUNCH_BLOCKS_YZ = std::numeric_limits<int32_t>::max();
+#     else
+      static inline constexpr size_t GPU_MAX_LAUNCH_BLOCKS_YZ = 65535;
+#     endif
+      static inline size_t gpu_max_launch_blocks(size_t block_threads , bool x_dimension = true)
+      {
+        const size_t n = s_gpu_max_launch_threads / std::max( block_threads , size_t(1) );
+        return std::clamp( n , size_t(1) , x_dimension ? size_t(std::numeric_limits<int32_t>::max()) : GPU_MAX_LAUNCH_BLOCKS_YZ );
+      }
     };
 
     // function to append a parallele execution list at the end
