@@ -256,7 +256,8 @@ else()
     set(ONIKA_GPU_LIBRARIES cudart)
 
     # CUDA specific compile options
-    set(ONIKA_CUDA_COMPILE_FLAGS "--Werror;cross-execution-space-call;--extended-lambda" CACHE STRING "Cuda extra flags")
+    # --expt-relaxed-constexpr: kernels with a list of elements use std::span, whose operator[] is a constexpr host function
+    set(ONIKA_CUDA_COMPILE_FLAGS "--Werror;cross-execution-space-call;--extended-lambda;--expt-relaxed-constexpr" CACHE STRING "Cuda extra flags")
     message(STATUS "Onika uses CUDA v${CMAKE_CUDA_COMPILER_VERSION} , arch=${CMAKE_CUDA_ARCHITECTURES} , root=${CUDA_SDK_ROOT_DIR}")
 
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "set(CUDA_SDK_ROOT_DIR ${CUDA_SDK_ROOT_DIR})\n")

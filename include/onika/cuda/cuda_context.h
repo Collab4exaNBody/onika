@@ -115,7 +115,19 @@ static inline constexpr auto onikaDevAttrPageableMemoryAccess = hipDeviceAttribu
 #define ONIKA_CU_PROF_RANGE_PUSH(s)                    ((void)0)
 #define ONIKA_CU_PROF_RANGE_POP()                       ((void)0)
 #endif
-#define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             cudaMemPrefetchAsync((const void*)(ptr),sz,0,st)
+// Cuda 13 replaced the destination device number with a cudaMemLocation
+static inline cudaError_t onika_cuda_prefetch_to_device(const void* ptr, size_t sz, cudaStream_t st)
+{
+#if CUDART_VERSION >= 13000
+  cudaMemLocation location = {};
+  location.type = cudaMemLocationTypeDevice;
+  location.id = 0;
+  return cudaMemPrefetchAsync(ptr,sz,location,0,st);
+#else
+  return cudaMemPrefetchAsync(ptr,sz,0,st);
+#endif
+}
+#define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             onika_cuda_prefetch_to_device((const void*)(ptr),sz,st)
 #define ONIKA_CU_CREATE_STREAM_NON_BLOCKING(streamref) cudaStreamCreateWithFlags( & streamref, cudaStreamNonBlocking )
 #define ONIKA_CU_STREAM_ADD_CALLBACK(stream,cb,udata)  cudaStreamAddCallback(stream,cb,udata,0u)
 #define ONIKA_CU_STREAM_SYNCHRONIZE(STREAM)            cudaStreamSynchronize(STREAM)
