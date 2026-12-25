@@ -37,7 +37,7 @@ namespace memory
   {
     MALLOC       = 0 ,
     CUDA_HOST    = 1 ,
-    UNIFIED_HOST = 2   // GPU-addressable memory from posix_memalign: unified-memory APUs only (see set_unified_memory)
+    UNIFIED_HOST = 2
   };
 
 # ifdef ONIKA_CUDA_VERSION
