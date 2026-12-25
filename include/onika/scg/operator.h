@@ -310,8 +310,9 @@ namespace onika { namespace scg
     size_t m_hash = 0;
     static size_t s_global_instance_index;
 
-    // data flow slots, in registration order (no fixed limit: a batch exposes the unresolved inputs and the outputs
-    // of all its nested operators, which may be many)
+    // data flow slots, in registration order. Storage grows as needed: a batch exposes the unresolved inputs and the
+    // outputs of all its nested operators, which may be many. MAX_SLOT_COUNT only stops a runaway registration
+    static constexpr size_t MAX_SLOT_COUNT = 100000;
     std::vector< std::pair<std::string,OperatorSlotBase*> > m_in_slot_storage;
     std::vector< std::pair<std::string,OperatorSlotBase*> > m_out_slot_storage;
 

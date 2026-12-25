@@ -618,6 +618,10 @@ namespace onika { namespace scg
     {
       fatal_error() << "operator " << pathname() << " : input slot '" << name << "' registered twice" << std::endl;
     }
+    if( m_in_slot_storage.size() >= MAX_SLOT_COUNT )
+    {
+      fatal_error() << "operator " << pathname() << " : more than " << MAX_SLOT_COUNT << " input slots, cannot add '" << name << "'" << std::endl;
+    }
     m_in_slot_storage.push_back( { name , s } );
     m_slots.insert(s);
   }
@@ -628,6 +632,10 @@ namespace onika { namespace scg
     if( out_slot_idx(name) != -1 || out_slot_idx(s) != -1 )
     {
       fatal_error() << "operator " << pathname() << " : output slot '" << name << "' registered twice" << std::endl;
+    }
+    if( m_out_slot_storage.size() >= MAX_SLOT_COUNT )
+    {
+      fatal_error() << "operator " << pathname() << " : more than " << MAX_SLOT_COUNT << " output slots, cannot add '" << name << "'" << std::endl;
     }
     m_out_slot_storage.push_back( { name , s } );
     m_slots.insert(s);

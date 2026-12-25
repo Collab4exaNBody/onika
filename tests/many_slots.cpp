@@ -17,7 +17,7 @@ specific language governing permissions and limitations
 under the License.
 */
 
-// An operator has no limit on its number of slots (they used to be stored in fixed arrays of 128 entries,
+// The slot storage of an operator grows as needed (slots used to be stored in fixed arrays of 128 entries,
 // overflowing silently in release builds). A batch exposes the unresolved inputs and the outputs of all its nested
 // operators, so a batch of N boolean_or operators, each rebound to its own names, has 2N inputs and N outputs, and the
 // global operator that provides the 2N values has 2N outputs (each result drives a conditional batch, so that the
