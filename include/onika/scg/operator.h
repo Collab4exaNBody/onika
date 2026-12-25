@@ -307,7 +307,7 @@ namespace onika { namespace scg
     static void task_start_callback( const onika::omp::OpenMPToolTaskTiming& evt );
     static void task_stop_callback( const onika::omp::OpenMPToolTaskTiming& evt );
   
-    static constexpr size_t MAX_SLOT_COUNT = 128;
+    static constexpr size_t MAX_SLOT_COUNT = 512; // a time loop exposes the unconnected slots of all its operators, 128 was not enough
   
     // operator unique id
     size_t m_hash = 0;
