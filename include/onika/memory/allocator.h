@@ -28,203 +28,210 @@ under the License.
 
 namespace onika
 {
-namespace memory
-{
-  /*
-    Host allocation kinds
-  */
-  enum class HostAllocationPolicy
+  namespace memory
   {
-    MALLOC       = 0 ,
-    CUDA_HOST    = 1 ,
-    UNIFIED_HOST = 2 , // GPU-addressable memory from posix_memalign: unified-memory APUs only (see set_unified_memory)
-    CUDA_HOST_MIRROR = 3 // as CUDA_HOST, with a device memory counterpart (see device_mirror.h). HIP devices only.
-  };
+    /*
+      Host allocation kinds
+    */
+    enum class HostAllocationPolicy
+    {
+      MALLOC = 0,
+      CUDA_HOST = 1,
+      UNIFIED_HOST = 2,
+      CUDA_HOST_MIRROR = 3
+    };
 
-# ifdef ONIKA_CUDA_VERSION
-  static inline constexpr HostAllocationPolicy CUDA_FALLBACK_ALLOC_POLICY = HostAllocationPolicy::CUDA_HOST;
-# else
-  static inline constexpr HostAllocationPolicy CUDA_FALLBACK_ALLOC_POLICY = HostAllocationPolicy::MALLOC;
-# endif
-
-  // prefered default alignment and chunk size on this machine
-# ifndef ONIKA_DEFAULT_ALIGNMENT
-  static inline constexpr size_t DEFAULT_ALIGNMENT = SimdRequirements<double>::alignment;
-# else
-  static inline constexpr size_t DEFAULT_ALIGNMENT = ONIKA_DEFAULT_ALIGNMENT;
-# endif
-
-# ifndef ONIKA_DEFAULT_CHUNK_SIZE
-  static inline constexpr size_t DEFAULT_CHUNK_SIZE = SimdRequirements<float>::chunksize;
-# else
-  static inline constexpr size_t DEFAULT_CHUNK_SIZE = ONIKA_DEFAULT_CHUNK_SIZE;
-# endif
-
-#ifndef ONIKA_MINIMUM_CUDA_ALIGNMENT
-  static inline constexpr size_t MINIMUM_CUDA_ALIGNMENT = 256;
+#ifdef ONIKA_CUDA_VERSION
+    static inline constexpr HostAllocationPolicy CUDA_FALLBACK_ALLOC_POLICY = HostAllocationPolicy::CUDA_HOST;
 #else
-  static inline constexpr size_t MINIMUM_CUDA_ALIGNMENT = ONIKA_MINIMUM_CUDA_ALIGNMENT;
+    static inline constexpr HostAllocationPolicy CUDA_FALLBACK_ALLOC_POLICY = HostAllocationPolicy::MALLOC;
 #endif
 
-  struct MemoryChunkInfo
-  {
-    void * alloc_base = nullptr;
-    size_t alloc_size = 0;
-    uint32_t alloc_flags = 0;  
-       
-    inline HostAllocationPolicy mem_type() const { return static_cast<HostAllocationPolicy>( alloc_flags & 0xFF ); }
-    inline unsigned int alignment() const { return alloc_flags >> 8; }
-    inline void * base_ptr() const { return alloc_base; }
-    inline size_t size() const { return alloc_size; }
-  };
+    // prefered default alignment and chunk size on this machine
+#ifndef ONIKA_DEFAULT_ALIGNMENT
+    static inline constexpr size_t DEFAULT_ALIGNMENT = SimdRequirements<double>::alignment;
+#else
+    static inline constexpr size_t DEFAULT_ALIGNMENT = ONIKA_DEFAULT_ALIGNMENT;
+#endif
 
-  /*
-    Configurable host allocator, based on malloc, cudaMallocManaged, or malloc for unified-memory GPUs
-  */
-  struct GenericHostAllocator
-  {
-    static inline constexpr size_t DefaultAlignBytes = std::max( MINIMUM_CUDA_ALIGNMENT , DEFAULT_ALIGNMENT );
-    static inline constexpr size_t add_info_size = sizeof(size_t) + sizeof(uint32_t);
-    
-    static bool s_enable_debug_log;
-    static void set_debug_log(bool b);
+#ifndef ONIKA_DEFAULT_CHUNK_SIZE
+    static inline constexpr size_t DEFAULT_CHUNK_SIZE = SimdRequirements<float>::chunksize;
+#else
+    static inline constexpr size_t DEFAULT_CHUNK_SIZE = ONIKA_DEFAULT_CHUNK_SIZE;
+#endif
 
-    MemoryChunkInfo memory_info( void* ptr , size_t s ) const;
-    void* allocate( size_t s , size_t a ) const;
-    void deallocate( void* ptr , size_t s ) const;
-    bool is_gpu_addressable( void* ptr , size_t s ) const;
-    bool operator == (const GenericHostAllocator& other) const;
-    HostAllocationPolicy get_policy() const;
-    bool allocates_gpu_addressable() const;
-    void set_gpu_addressable_allocation(bool yn );
-    // call after set_gpu_addressable_allocation(true) : blocks get a device memory counterpart, if available and enabled
-    void set_device_mirrored(bool yn);
-    bool device_mirrored() const;
-    
-    HostAllocationPolicy m_alloc_policy = HostAllocationPolicy::MALLOC;
+#ifndef ONIKA_MINIMUM_CUDA_ALIGNMENT
+    static inline constexpr size_t MINIMUM_CUDA_ALIGNMENT = 256;
+#else
+    static inline constexpr size_t MINIMUM_CUDA_ALIGNMENT = ONIKA_MINIMUM_CUDA_ALIGNMENT;
+#endif
 
-    // Unified memory (opt-in, configuration.onika.unified_memory or ONIKA_UNIFIED_MEMORY=1): GPU-addressable allocations
-    // (CUDA_HOST policy) are made with posix_memalign instead of cudaMallocManaged / hipMallocManaged and tagged
-    // UNIFIED_HOST. Only for GPUs that share the host memory and access pageable memory (APU such as AMD MI300A, with
-    // HSA_XNACK=1): the GPU reads and writes that memory directly, and MPI sees host memory (Cray MPICH's GTL fails on
-    // managed pointers within a node). Each allocation records its own type, so memory allocated before the switch is
-    // still freed the right way.
-    static bool s_unified_memory;
-    static bool unified_memory();
-    static void set_unified_memory(bool yn);
-
-#   ifdef ONIKA_CUDA_VERSION
-    static bool s_enable_cuda;
-    static bool cuda_enabled();
-    static void set_cuda_enabled(bool yn);
-#   else
-    static inline constexpr bool cuda_enabled() { return false; }
-    static inline constexpr void set_cuda_enabled(bool) {}
-#   endif
-  };
-
-  // STL compatible host memory allocator.
-  template <class T>
-  struct CudaManagedAllocator
-  {
-    typedef T value_type;
-
-    inline T* allocate (std::size_t n)
+    struct MemoryChunkInfo
     {
-      constexpr size_t al = (CUDA_FALLBACK_ALLOC_POLICY==HostAllocationPolicy::CUDA_HOST) ? std::max( alignof(T) , MINIMUM_CUDA_ALIGNMENT ) : alignof(T);
-      return static_cast<T*>( GenericHostAllocator{CUDA_FALLBACK_ALLOC_POLICY} .allocate( sizeof(T) * n , al ) );
-    }
+      void *alloc_base = nullptr;
+      size_t alloc_size = 0;
+      uint32_t alloc_flags = 0;
 
-    inline void deallocate (T* p, std::size_t n)
+      inline HostAllocationPolicy mem_type() const { return static_cast<HostAllocationPolicy>(alloc_flags & 0xFF); }
+      inline unsigned int alignment() const { return alloc_flags >> 8; }
+      inline void *base_ptr() const { return alloc_base; }
+      inline size_t size() const { return alloc_size; }
+    };
+
+    /*
+      Configurable host allocator, based on malloc, cudaMallocManaged, or malloc for unified-memory GPUs
+    */
+    struct GenericHostAllocator
     {
-      GenericHostAllocator{CUDA_FALLBACK_ALLOC_POLICY} .deallocate( p , sizeof(T) * n );
-    }
+      static inline constexpr size_t DefaultAlignBytes = std::max(MINIMUM_CUDA_ALIGNMENT, DEFAULT_ALIGNMENT);
+      static inline constexpr size_t add_info_size = sizeof(size_t) + sizeof(uint32_t);
 
-    template<class U> inline bool operator == (const U&) const { return false; }
-    inline bool operator == (const CudaManagedAllocator<T>&) const { return true; }
+      static bool s_enable_debug_log;
+      static void set_debug_log(bool b);
 
-    template<class U> inline bool operator != (const U& other) const { return ! (*this == other); }
-  };
+      MemoryChunkInfo memory_info(void *ptr, size_t s) const;
+      void *allocate(size_t s, size_t a) const;
+      void deallocate(void *ptr, size_t s) const;
+      bool is_gpu_addressable(void *ptr, size_t s) const;
+      bool operator==(const GenericHostAllocator &other) const;
+      HostAllocationPolicy get_policy() const;
+      bool allocates_gpu_addressable() const;
+      void set_gpu_addressable_allocation(bool yn);
+      // call after set_gpu_addressable_allocation(true) : blocks get a device memory counterpart, if available and enabled
+      void set_device_mirrored(bool yn);
+      bool device_mirrored() const;
 
-  // default allocator used if none provided
-  using DefaultAllocator = GenericHostAllocator;
+      HostAllocationPolicy m_alloc_policy = HostAllocationPolicy::MALLOC;
 
-  template <class T>
-  struct NullAllocator
-  {
-    typedef T value_type;
-    ONIKA_HOST_DEVICE_FUNC inline T* allocate (std::size_t n) { return nullptr; }
-    ONIKA_HOST_DEVICE_FUNC inline void deallocate (T* p, std::size_t n) { }
+      static bool s_unified_memory;
+      static bool unified_memory();
+      static void set_unified_memory(bool yn);
 
-    template<class U> ONIKA_HOST_DEVICE_FUNC inline bool operator == (const U&) const { return false; }
-    ONIKA_HOST_DEVICE_FUNC inline bool operator == (const NullAllocator<T>&) const { return true; }
+#ifdef ONIKA_CUDA_VERSION
+      static bool s_enable_cuda;
+      static bool cuda_enabled();
+      static void set_cuda_enabled(bool yn);
+#else
+      static inline constexpr bool cuda_enabled() { return false; }
+      static inline constexpr void set_cuda_enabled(bool) {}
+#endif
+    };
 
-    template<class U> ONIKA_HOST_DEVICE_FUNC inline bool operator != (const U& other) const { return ! (*this == other); }    
-  };
-
-  // Host-Device compatible STL vectors
-  template<class T> using CudaMMVector = std::vector< T , CudaManagedAllocator<T> >;
-
-  /*
-   * Simple array with managed memory allocation.
-   * WARNING: this is not a std::vector, resize fully deallocates and reallocates memory at each call,
-   * and elements are NOT conserved across resize
-   */
-  template<class T>
-  struct CudaMMArray
-  {
-    T * m_data_pointer = nullptr;
-    size_t m_size = 0;
-    ONIKA_HOST_DEVICE_FUNC inline const T & operator [] (size_t i) const { return m_data_pointer[i]; }
-    ONIKA_HOST_DEVICE_FUNC inline T & operator [] (size_t i) { return m_data_pointer[i]; }
-    ONIKA_HOST_DEVICE_FUNC inline size_t size() const { return m_size; }
-    inline void resize(size_t sz)
+    // STL compatible host memory allocator.
+    template <class T>
+    struct CudaManagedAllocator
     {
-      if( m_data_pointer != nullptr ) CudaManagedAllocator<T>::deallocate( m_data_pointer , m_size );
-      m_size = sz;
-      if( m_size > 0 ) m_data_pointer = CudaManagedAllocator<T>::allocate( m_size );
-      else m_data_pointer = nullptr;
-    }
-    inline void clear() { resize(0); }
-    inline T * begin() const { return m_data_pointer; }
-    inline T * end() const { return m_data_pointer + m_size; }
-    inline ~CudaMMArray() { clear(); }
-  };
+      typedef T value_type;
 
-  // useful macro to indicate the compiler a pointer is aligned
-# ifndef __CUDACC__
-# define ONIKA_ASSUME_ALIGNED(x) x = ( decltype(x) __restrict__ ) __builtin_assume_aligned( x , ::onika::memory::DEFAULT_ALIGNMENT )
-# define ONIKA__bultin_assume_aligned(x,a) __builtin_assume_aligned( x , a )
-# else
-# define ONIKA_ASSUME_ALIGNED(x) while(false)
-# define ONIKA__bultin_assume_aligned(x,a) (x)
-# endif
+      inline T *allocate(std::size_t n)
+      {
+        constexpr size_t al = (CUDA_FALLBACK_ALLOC_POLICY == HostAllocationPolicy::CUDA_HOST) ? std::max(alignof(T), MINIMUM_CUDA_ALIGNMENT) : alignof(T);
+        return static_cast<T *>(GenericHostAllocator{CUDA_FALLBACK_ALLOC_POLICY}.allocate(sizeof(T) * n, al));
+      }
 
-} // onika::memory
+      inline void deallocate(T *p, std::size_t n)
+      {
+        GenericHostAllocator{CUDA_FALLBACK_ALLOC_POLICY}.deallocate(p, sizeof(T) * n);
+      }
+
+      template <class U>
+      inline bool operator==(const U &) const { return false; }
+      inline bool operator==(const CudaManagedAllocator<T> &) const { return true; }
+
+      template <class U>
+      inline bool operator!=(const U &other) const { return !(*this == other); }
+    };
+
+    // default allocator used if none provided
+    using DefaultAllocator = GenericHostAllocator;
+
+    template <class T>
+    struct NullAllocator
+    {
+      typedef T value_type;
+      ONIKA_HOST_DEVICE_FUNC inline T *allocate(std::size_t n) { return nullptr; }
+      ONIKA_HOST_DEVICE_FUNC inline void deallocate(T *p, std::size_t n) {}
+
+      template <class U>
+      ONIKA_HOST_DEVICE_FUNC inline bool operator==(const U &) const { return false; }
+      ONIKA_HOST_DEVICE_FUNC inline bool operator==(const NullAllocator<T> &) const { return true; }
+
+      template <class U>
+      ONIKA_HOST_DEVICE_FUNC inline bool operator!=(const U &other) const { return !(*this == other); }
+    };
+
+    // Host-Device compatible STL vectors
+    template <class T>
+    using CudaMMVector = std::vector<T, CudaManagedAllocator<T>>;
+
+    /*
+     * Simple array with managed memory allocation.
+     * WARNING: this is not a std::vector, resize fully deallocates and reallocates memory at each call,
+     * and elements are NOT conserved across resize
+     */
+    template <class T>
+    struct CudaMMArray
+    {
+      T *m_data_pointer = nullptr;
+      size_t m_size = 0;
+      ONIKA_HOST_DEVICE_FUNC inline const T &operator[](size_t i) const { return m_data_pointer[i]; }
+      ONIKA_HOST_DEVICE_FUNC inline T &operator[](size_t i) { return m_data_pointer[i]; }
+      ONIKA_HOST_DEVICE_FUNC inline size_t size() const { return m_size; }
+      inline void resize(size_t sz)
+      {
+        if (m_data_pointer != nullptr)
+          CudaManagedAllocator<T>::deallocate(m_data_pointer, m_size);
+        m_size = sz;
+        if (m_size > 0)
+          m_data_pointer = CudaManagedAllocator<T>::allocate(m_size);
+        else
+          m_data_pointer = nullptr;
+      }
+      inline void clear() { resize(0); }
+      inline T *begin() const { return m_data_pointer; }
+      inline T *end() const { return m_data_pointer + m_size; }
+      inline ~CudaMMArray() { clear(); }
+    };
+
+    // useful macro to indicate the compiler a pointer is aligned
+#ifndef __CUDACC__
+#define ONIKA_ASSUME_ALIGNED(x) x = (decltype(x) __restrict__)__builtin_assume_aligned(x, ::onika::memory::DEFAULT_ALIGNMENT)
+#define ONIKA__bultin_assume_aligned(x, a) __builtin_assume_aligned(x, a)
+#else
+#define ONIKA_ASSUME_ALIGNED(x) while (false)
+#define ONIKA__bultin_assume_aligned(x, a) (x)
+#endif
+
+  } // onika::memory
 
 } // onika
 
 namespace YAML
 {
 
-  template<class T> struct convert< ::onika::memory::CudaMMVector<T> >
+  template <class T>
+  struct convert<::onika::memory::CudaMMVector<T>>
   {
-    static inline Node encode(const ::onika::memory::CudaMMVector<T>& v)
+    static inline Node encode(const ::onika::memory::CudaMMVector<T> &v)
     {
       Node node;
-      for(const auto & x : v) node.push_back(x);
+      for (const auto &x : v)
+        node.push_back(x);
       return node;
     }
-    static inline bool decode(const Node& node, ::onika::memory::CudaMMVector<T>& v)
+    static inline bool decode(const Node &node, ::onika::memory::CudaMMVector<T> &v)
     {
-      if( ! node.IsSequence() ) { return false; }
+      if (!node.IsSequence())
+      {
+        return false;
+      }
       const size_t sz = node.size();
       v.clear();
-      v.reserve( sz );
-      for(size_t i=0;i<sz;i++) v.push_back( node[i].as<T>() );
+      v.reserve(sz);
+      for (size_t i = 0; i < sz; i++)
+        v.push_back(node[i].as<T>());
       return true;
     }
   };
 
 }
-
