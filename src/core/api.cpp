@@ -611,6 +611,30 @@ namespace onika
       if( n_gpus == 0 ) { onika::cuda::CudaContext::set_global_gpu_enable( false ); }
       onika::memory::GenericHostAllocator::set_cuda_enabled( n_gpus > 0 );
 
+      // unified memory (APU): GPU-addressable allocations from posix_memalign instead of managed allocations
+      const char* um_env = std::getenv("ONIKA_UNIFIED_MEMORY");
+      const bool unified_memory = configuration.onika.unified_memory || ( um_env != nullptr && std::atoi(um_env) != 0 );
+      if( unified_memory && n_gpus > 0 )
+      {
+#       ifdef ONIKA_CUDA_VERSION
+        for(int d=0;d<n_gpus;d++)
+        {
+          int integrated = 0, pageable = 0;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &integrated , onikaDevAttrIntegrated , d ) );
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &pageable , onikaDevAttrPageableMemoryAccess , d ) );
+          if( ! integrated || ! pageable )
+          {
+            fatal_error() << "unified_memory requested (configuration.onika.unified_memory or ONIKA_UNIFIED_MEMORY) but GPU "<<d
+                          << " is " << (integrated?"":"not an integrated (APU) GPU") << ((!integrated && !pageable)?" and ":"")
+                          << (pageable?"":"cannot access pageable host memory (HSA_XNACK=1 needed on AMD)")
+                          << ": remove the option on this machine" << std::endl;
+          }
+        }
+#       endif
+        onika::memory::GenericHostAllocator::set_unified_memory( true );
+        lout << "GPU unified memory: GPU-addressable allocations use host memory (posix_memalign)" << std::endl;
+      }
+
       onika::parallel::ParallelExecutionContext::s_gpu_sm_mult    = configuration.onika.gpu_sm_mult;
       onika::parallel::ParallelExecutionContext::s_gpu_sm_add     = configuration.onika.gpu_sm_add;
       onika::parallel::ParallelExecutionContext::s_gpu_block_size = configuration.onika.gpu_block_size;

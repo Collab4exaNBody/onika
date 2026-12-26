@@ -104,6 +104,7 @@ namespace onika
       ONIKA_APP_CONFIG_Item( IntVector    , gpu_block_dims          , DEFAULT_GPU_BLOCK_DIMS         , "GPU kernel block preferred dimensions for ND kernels" );
       ONIKA_APP_CONFIG_Item( StringVector , gpu_disable_filter      , {}                             , "list of regular expressions matching paths of operators whose access to the GPU is disabled" );
       ONIKA_APP_CONFIG_Item( StringVector , gpu_enable_filter       , {}                             , "list of regular expressions matching paths of operators with GPU enabled, regardless of gpu_disable_filter settings" );
+      ONIKA_APP_CONFIG_Item( bool         , unified_memory          , false                          , "GPU-addressable memory from posix_memalign instead of managed allocations: unified-memory APUs only (e.g. AMD MI300A with HSA_XNACK=1); also enabled by ONIKA_UNIFIED_MEMORY=1" );
     ONIKA_APP_CONFIG_End();
 
     ONIKA_APP_CONFIG_Begin( physics                                                                  , "Physics parameters and constants" );

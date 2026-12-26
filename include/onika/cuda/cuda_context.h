@@ -88,6 +88,8 @@ static inline constexpr auto onikaLimitMallocHeapSize        = hipLimitMallocHea
 static inline constexpr auto onikaMemcpyDeviceToHost         = hipMemcpyDeviceToHost;
 static inline constexpr auto onikaMemcpyHostToDevice         = hipMemcpyHostToDevice;
 static inline constexpr auto onikaDevAttrClockRate           = hipDeviceAttributeClockRate;
+static inline constexpr auto onikaDevAttrIntegrated          = hipDeviceAttributeIntegrated;
+static inline constexpr auto onikaDevAttrPageableMemoryAccess = hipDeviceAttributePageableMemoryAccess;
 
 #else
 
@@ -156,6 +158,8 @@ static inline constexpr auto onikaLimitMallocHeapSize        = cudaLimitMallocHe
 static inline constexpr auto onikaMemcpyDeviceToHost         = cudaMemcpyDeviceToHost;
 static inline constexpr auto onikaMemcpyHostToDevice         = cudaMemcpyHostToDevice;
 static inline constexpr auto onikaDevAttrClockRate           = cudaDevAttrClockRate;
+static inline constexpr auto onikaDevAttrIntegrated          = cudaDevAttrIntegrated;
+static inline constexpr auto onikaDevAttrPageableMemoryAccess = cudaDevAttrPageableMemoryAccess;
 
 #endif
 

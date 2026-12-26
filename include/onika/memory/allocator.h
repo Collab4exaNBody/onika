@@ -35,8 +35,9 @@ namespace memory
   */
   enum class HostAllocationPolicy
   {
-    MALLOC    = 0 ,
-    CUDA_HOST = 1
+    MALLOC       = 0 ,
+    CUDA_HOST    = 1 ,
+    UNIFIED_HOST = 2
   };
 
 # ifdef ONIKA_CUDA_VERSION
@@ -77,7 +78,7 @@ namespace memory
   };
 
   /*
-    Configurable host allocator, either based on malloc or cudaMallocManaged
+    Configurable host allocator, based on malloc, cudaMallocManaged, or malloc for unified-memory GPUs
   */
   struct GenericHostAllocator
   {
@@ -97,6 +98,10 @@ namespace memory
     void set_gpu_addressable_allocation(bool yn );
     
     HostAllocationPolicy m_alloc_policy = HostAllocationPolicy::MALLOC;
+
+    static bool s_unified_memory;
+    static bool unified_memory();
+    static void set_unified_memory(bool yn);
 
 #   ifdef ONIKA_CUDA_VERSION
     static bool s_enable_cuda;
