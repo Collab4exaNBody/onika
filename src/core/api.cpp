@@ -593,6 +593,94 @@ namespace onika
 
 
 
+    // Where the memory shared by the CPU and the GPU lives: configuration.onika.gpu_memory, see onika/memory/allocator.h
+    static void
+    select_gpu_memory_mode( const onika::app::ApplicationConfiguration & configuration , [[maybe_unused]] int n_gpus )
+    {
+      using onika::memory::GpuMemoryMode;
+      using onika::memory::GenericHostAllocator;
+
+      std::string mode = configuration.onika.gpu_memory;
+      std::string reason = "gpu_memory";
+      const char* um_env = std::getenv("ONIKA_UNIFIED_MEMORY");
+      if( um_env != nullptr && std::atoi(um_env) != 0 ) { mode = "unified"; reason = "ONIKA_UNIFIED_MEMORY"; }
+      else if( configuration.onika.unified_memory )     { mode = "unified"; reason = "unified_memory"; }
+
+      if( ! mode.empty() && mode != "standard" && mode != "auto" && mode != "pool" && mode != "mirror" && mode != "unified" )
+      {
+        fatal_error() << "configuration.onika.gpu_memory: '"<<mode<<"' is not one of standard, auto, pool, mirror, unified" << std::endl;
+      }
+
+#     ifdef ONIKA_CUDA_VERSION
+      if( n_gpus <= 0 ) return;
+
+      onikaDeviceProp_t prop;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_PROPERTIES( &prop , 0 ) );
+      const std::string gpu_name = prop.name;
+
+#     ifdef ONIKA_HIP_VERSION
+      int integrated = 0;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &integrated , onikaDevAttrIntegrated , 0 ) );
+      const std::string auto_mode = integrated ? "pool" : "mirror";
+      // MI355X: runs hung with page migration, and took nodes down
+      const bool migration_unsafe = ( gpu_name.find("MI355X") != std::string::npos );
+#     else
+      const std::string auto_mode = "standard";
+      const bool migration_unsafe = false;
+#     endif
+
+      if( mode == "auto" ) { mode = auto_mode; reason = "auto, " + gpu_name; }
+      else if( mode.empty() )
+      {
+        mode = migration_unsafe ? "mirror" : "standard";
+        reason = migration_unsafe ? ( "default, " + gpu_name ) : "default";
+      }
+
+      if( mode == "unified" )
+      {
+        for(int d=0;d<n_gpus;d++)
+        {
+          int apu = 0, pageable = 0;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &apu , onikaDevAttrIntegrated , d ) );
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &pageable , onikaDevAttrPageableMemoryAccess , d ) );
+          if( ! apu )
+          {
+            fatal_error() << "gpu_memory: unified ("<<reason<<") needs a GPU that shares the memory of the CPU (APU), GPU "<<d<<" ("<<gpu_name
+                          << ") does not: use gpu_memory: auto" << std::endl;
+          }
+          if( ! pageable )
+          {
+            fatal_error() << "gpu_memory: unified ("<<reason<<") needs page faults on the GPU. Add this line before the run:\n  export HSA_XNACK=1" << std::endl;
+          }
+        }
+      }
+#     ifndef ONIKA_HIP_VERSION
+      if( mode == "pool" || mode == "mirror" )
+      {
+        fatal_error() << "gpu_memory: "<<mode<<" exists for AMD GPUs only, not for "<<gpu_name<<": use gpu_memory: auto" << std::endl;
+      }
+#     endif
+
+      GenericHostAllocator::set_gpu_memory_mode( mode == "unified" ? GpuMemoryMode::UNIFIED : mode == "mirror" ? GpuMemoryMode::MIRROR
+                                               : mode == "pool" ? GpuMemoryMode::POOL : GpuMemoryMode::STANDARD );
+      const std::string env = GenericHostAllocator::gpu_memory_env_override();
+      const std::string used = GenericHostAllocator::gpu_memory_mode_name();
+      lout << "GPU memory: " << used << " (" << ( env.empty() ? reason : env ) << ")" << std::endl;
+
+#     ifdef ONIKA_HIP_VERSION
+      if( used == "standard" && migration_unsafe )
+      {
+        lerr << "Warning: GPU memory 'standard' can hang on "<<gpu_name<<", gpu_memory: mirror is recommended" << std::endl;
+      }
+      const char* xnack = std::getenv("HSA_XNACK");
+      if( used == "standard" && ! integrated && ( xnack == nullptr || std::atoi(xnack) == 0 ) )
+      {
+        lout << "  without HSA_XNACK=1, 'standard' leaves the shared arrays in CPU memory: slower on this GPU" << std::endl;
+      }
+#     endif
+#     endif
+    }
+
     int
     initialize_gpu( const onika::app::ApplicationConfiguration & configuration )
     {
@@ -614,29 +702,7 @@ namespace onika
       if( n_gpus == 0 ) { onika::cuda::CudaContext::set_global_gpu_enable( false ); }
       onika::memory::GenericHostAllocator::set_cuda_enabled( n_gpus > 0 );
 
-      // unified memory (APU): GPU-addressable allocations from posix_memalign instead of managed allocations
-      const char* um_env = std::getenv("ONIKA_UNIFIED_MEMORY");
-      const bool unified_memory = configuration.onika.unified_memory || ( um_env != nullptr && std::atoi(um_env) != 0 );
-      if( unified_memory && n_gpus > 0 )
-      {
-#       ifdef ONIKA_CUDA_VERSION
-        for(int d=0;d<n_gpus;d++)
-        {
-          int integrated = 0, pageable = 0;
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &integrated , onikaDevAttrIntegrated , d ) );
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &pageable , onikaDevAttrPageableMemoryAccess , d ) );
-          if( ! integrated || ! pageable )
-          {
-            fatal_error() << "unified_memory requested (configuration.onika.unified_memory or ONIKA_UNIFIED_MEMORY) but GPU "<<d
-                          << " is " << (integrated?"":"not an integrated (APU) GPU") << ((!integrated && !pageable)?" and ":"")
-                          << (pageable?"":"cannot access pageable host memory (HSA_XNACK=1 needed on AMD)")
-                          << ": remove the option on this machine" << std::endl;
-          }
-        }
-#       endif
-        onika::memory::GenericHostAllocator::set_unified_memory( true );
-        lout << "GPU unified memory: GPU-addressable allocations use host memory (posix_memalign)" << std::endl;
-      }
+      select_gpu_memory_mode( configuration , n_gpus );
 
       onika::parallel::ParallelExecutionContext::s_gpu_sm_mult    = configuration.onika.gpu_sm_mult;
       onika::parallel::ParallelExecutionContext::s_gpu_sm_add     = configuration.onika.gpu_sm_add;

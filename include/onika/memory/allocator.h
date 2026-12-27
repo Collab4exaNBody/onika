@@ -19,6 +19,7 @@ under the License.
 
 #pragma once
 
+#include <string>
 #include <onika/memory/simd.h>
 #include <onika/cuda/cuda.h>
 #include <yaml-cpp/yaml.h>
@@ -40,6 +41,15 @@ namespace onika
       UNIFIED_HOST = 2,
       CUDA_HOST_MIRROR = 3
     };
+
+    /*
+      Where the memory shared by the CPU and the GPU lives (configuration.onika.gpu_memory) :
+      STANDARD : one managed allocation per block, pages move between CPU and GPU on demand
+      POOL     : blocks carved out of a few large managed arenas, resident in CPU memory (HIP only)
+      MIRROR   : POOL, plus a device memory copy of the particle arrays (HIP only, see onika/memory/device_mirror.h)
+      UNIFIED  : ordinary CPU memory, for GPUs that share it (APU)
+    */
+    enum class GpuMemoryMode { STANDARD , POOL , MIRROR , UNIFIED };
 
 #ifdef ONIKA_CUDA_VERSION
     static inline constexpr HostAllocationPolicy CUDA_FALLBACK_ALLOC_POLICY = HostAllocationPolicy::CUDA_HOST;
@@ -106,6 +116,14 @@ namespace onika
       static bool s_unified_memory;
       static bool unified_memory();
       static void set_unified_memory(bool yn);
+
+      // Set once, before the first GPU-addressable allocation. The environment variables ONIKA_HIP_MANAGED_PLACEMENT and
+      // ONIKA_HIP_DEVICE_MIRROR have priority over it (see src/cuda/allocator.cpp).
+      static GpuMemoryMode s_gpu_memory_mode;
+      static void set_gpu_memory_mode(GpuMemoryMode m);
+      // mode really in use, and the environment variable that decided it, if any (empty otherwise)
+      static std::string gpu_memory_mode_name();
+      static std::string gpu_memory_env_override();
 
 #ifdef ONIKA_CUDA_VERSION
       static bool s_enable_cuda;

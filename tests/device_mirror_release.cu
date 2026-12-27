@@ -103,6 +103,7 @@ int main()
   int n_gpus = 0;
   if( ONIKA_CU_GET_DEVICE_COUNT(&n_gpus) != hipSuccess || n_gpus < 1 ) { std::printf("no GPU found : SKIPPED\n"); return 0; }
   GenericHostAllocator::set_cuda_enabled( true );
+  GenericHostAllocator::set_gpu_memory_mode( onika::memory::GpuMemoryMode::MIRROR );
   GenericHostAllocator alloc { HostAllocationPolicy::CUDA_HOST };
   alloc.set_device_mirrored( true );
   if( ! alloc.device_mirrored() ) { std::printf("device mirror not enabled : SKIPPED\n"); return 0; }

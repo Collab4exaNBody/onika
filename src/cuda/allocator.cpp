@@ -18,6 +18,7 @@ under the License.
 */
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 #ifdef ONIKA_CUDA_VERSION
 #include <onika/cuda/cuda_context.h>
@@ -53,15 +54,16 @@ namespace onika
 
 #   ifdef ONIKA_HIP_VERSION
     /*
-      Placement of managed (hipMallocManaged) memory on HIP devices. ONIKA_HIP_MANAGED_PLACEMENT selects one of :
+      Placement of managed (hipMallocManaged) memory on HIP devices, chosen by GenericHostAllocator::set_gpu_memory_mode
+      (STANDARD : migration, POOL and MIRROR : pool). ONIKA_HIP_MANAGED_PLACEMENT has priority over it, one of :
 
-      pool (default) : managed blocks are carved out of a few large managed arenas whose preferred location is the
+      pool : managed blocks are carved out of a few large managed arenas whose preferred location is the
         host, and recycled through per size free lists. Nothing migrates : what the host writes stays in host memory
         and kernels access it in place. Compared to one hipMallocManaged per block, the driver handles a few address
         ranges instead of one per grid cell (a unified memory operation costs 0.2 to 0.4 ms per range), and a block
         that is released and allocated again does not go through the driver at all.
       host : one hipMallocManaged per block, preferred location host.
-      migration : one hipMallocManaged per block, runtime default (page fault driven migration both ways).
+      migration (default) : one hipMallocManaged per block, runtime default (page fault driven migration both ways).
         ONIKA_HIP_MANAGED_MIGRATION=1 is kept as a synonym.
 
       ONIKA_HIP_MANAGED_ARENA_MB (default 256) and ONIKA_HIP_MANAGED_POOL_MAX_KB (default 4096, largest pooled block)
@@ -87,6 +89,9 @@ namespace onika
         return ( endp == e || v == 0 ) ? dflt : static_cast<size_t>(v);
       }
 
+      // true once the placement is fixed : blocks are released according to it, it cannot change afterwards
+      std::atomic<bool> s_hip_placement_used { false };
+
       inline HipManagedPlacement hip_managed_placement()
       {
         static const HipManagedPlacement s_placement = []() -> HipManagedPlacement {
@@ -100,8 +105,11 @@ namespace onika
               std::abort();
             }
             if( env_is_set_true("ONIKA_HIP_MANAGED_MIGRATION") ) return HipManagedPlacement::MIGRATION;
-            return HipManagedPlacement::POOL;
+            if( env_is_set_true("ONIKA_HIP_DEVICE_MIRROR") ) return HipManagedPlacement::POOL;
+            const auto mode = GenericHostAllocator::s_gpu_memory_mode;
+            return ( mode == GpuMemoryMode::POOL || mode == GpuMemoryMode::MIRROR ) ? HipManagedPlacement::POOL : HipManagedPlacement::MIGRATION;
           }();
+        s_hip_placement_used.store( true );
         return s_placement;
       }
 
@@ -566,8 +574,11 @@ namespace onika
         static DeviceMirrorGlobals * s_g = []() -> DeviceMirrorGlobals* {
             auto * g = new DeviceMirrorGlobals();
             const char* e = std::getenv("ONIKA_HIP_DEVICE_MIRROR");
-            const bool opt_out = ( e != nullptr && e[0] == '0' );
-            g->enabled = ( hip_managed_placement() == HipManagedPlacement::POOL ) && ! opt_out;
+            const char* p = std::getenv("ONIKA_HIP_MANAGED_PLACEMENT");
+            // ONIKA_HIP_MANAGED_PLACEMENT=pool alone means pool and mirror
+            bool wanted = ( GenericHostAllocator::s_gpu_memory_mode == GpuMemoryMode::MIRROR ) || ( p != nullptr && p[0] != '\0' );
+            if( e != nullptr && e[0] != '\0' ) wanted = ( e[0] != '0' );
+            g->enabled = wanted && ( hip_managed_placement() == HipManagedPlacement::POOL );
             g->check = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_CHECK");
             { const char* ge = std::getenv("ONIKA_HIP_DEVICE_MIRROR_GUARD"); g->guard = g->check && ! ( ge != nullptr && ge[0] == '0' ); }
             g->stats = env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_STATS") || env_is_set_true("ONIKA_HIP_DEVICE_MIRROR_VERBOSE");
@@ -1070,6 +1081,53 @@ namespace onika
     bool GenericHostAllocator::s_unified_memory = false;
     bool GenericHostAllocator::unified_memory() { return s_unified_memory; }
     void GenericHostAllocator::set_unified_memory(bool yn) { s_unified_memory = yn; }
+
+    GpuMemoryMode GenericHostAllocator::s_gpu_memory_mode = GpuMemoryMode::STANDARD;
+
+    void GenericHostAllocator::set_gpu_memory_mode(GpuMemoryMode m)
+    {
+#     ifdef ONIKA_HIP_VERSION
+      if( m != s_gpu_memory_mode && s_hip_placement_used.load() )
+      {
+        std::cerr << "GPU memory mode cannot change after the first GPU-addressable allocation of the process" << std::endl;
+        std::abort();
+      }
+#     endif
+      s_gpu_memory_mode = m;
+      s_unified_memory = ( m == GpuMemoryMode::UNIFIED );
+    }
+
+    std::string GenericHostAllocator::gpu_memory_env_override()
+    {
+#     if defined(ONIKA_HIP_VERSION)
+      const auto names = { "ONIKA_HIP_MANAGED_PLACEMENT" , "ONIKA_HIP_MANAGED_MIGRATION" , "ONIKA_HIP_DEVICE_MIRROR" };
+#     else
+      const std::initializer_list<const char*> names = {};
+#     endif
+      std::string s;
+      if( s_gpu_memory_mode == GpuMemoryMode::UNIFIED ) return s;   // no managed allocation : nothing to override
+      for(const char* n : names)
+      {
+        const char* e = std::getenv(n);
+        if( e != nullptr && e[0] != '\0' ) s += ( s.empty() ? "" : " " ) + std::string(n) + "=" + e;
+      }
+      return s;
+    }
+
+    std::string GenericHostAllocator::gpu_memory_mode_name()
+    {
+      if( s_gpu_memory_mode == GpuMemoryMode::UNIFIED ) return "unified";
+#     if defined(ONIKA_HIP_VERSION)
+      switch( hip_managed_placement() )
+      {
+        case HipManagedPlacement::POOL : return device_mirror_globals().enabled ? "mirror" : "pool";
+        case HipManagedPlacement::HOST : return "host";
+        default : return "standard";
+      }
+#     else
+      return "standard";
+#     endif
+    }
 
     bool GenericHostAllocator::s_enable_debug_log = false;
     void GenericHostAllocator::set_debug_log(bool b) { s_enable_debug_log = b; }
