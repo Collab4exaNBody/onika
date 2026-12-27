@@ -102,9 +102,11 @@ namespace onika
       ONIKA_APP_CONFIG_Item( int          , gpu_sm_add              , 0                              , "GPU number of blocks added to grid size" );
       ONIKA_APP_CONFIG_Item( int          , gpu_block_size          , ONIKA_CU_MAX_THREADS_PER_BLOCK , "GPU kernel block size, in threads, for 1D kernels" );
       ONIKA_APP_CONFIG_Item( IntVector    , gpu_block_dims          , DEFAULT_GPU_BLOCK_DIMS         , "GPU kernel block preferred dimensions for ND kernels" );
+      ONIKA_APP_CONFIG_Item( long         , gpu_max_launch_threads  , 0                              , "maximum number of threads of a GPU kernel launch, 1D kernels above it are split in several launches. 0: 2^32-1, the HIP limit (lower values are for tests)" );
       ONIKA_APP_CONFIG_Item( StringVector , gpu_disable_filter      , {}                             , "list of regular expressions matching paths of operators whose access to the GPU is disabled" );
       ONIKA_APP_CONFIG_Item( StringVector , gpu_enable_filter       , {}                             , "list of regular expressions matching paths of operators with GPU enabled, regardless of gpu_disable_filter settings" );
-      ONIKA_APP_CONFIG_Item( bool         , unified_memory          , false                          , "GPU-addressable memory from posix_memalign instead of managed allocations: unified-memory APUs only (e.g. AMD MI300A with HSA_XNACK=1); also enabled by ONIKA_UNIFIED_MEMORY=1" );
+      ONIKA_APP_CONFIG_Item( std::string  , gpu_memory              , ""                             , "where the memory shared by the CPU and the GPU lives. 'standard': one managed allocation per array, pages move on demand (default, except on AMD MI355X: mirror). 'pool': grouped managed allocations. 'mirror': pool, plus a GPU copy of the particles (AMD only). 'unified': ordinary CPU memory (APUs, e.g. AMD MI300A with HSA_XNACK=1). 'auto': chosen from the GPU" );
+      ONIKA_APP_CONFIG_Item( bool         , unified_memory          , false                          , "same as gpu_memory: unified; also enabled by ONIKA_UNIFIED_MEMORY=1" );
     ONIKA_APP_CONFIG_End();
 
     ONIKA_APP_CONFIG_Begin( physics                                                                  , "Physics parameters and constants" );

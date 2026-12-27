@@ -19,8 +19,11 @@ under the License.
 
 #include <onika/app/api.h>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <fenv.h>
 #include <cstdlib>
+#include <mpi.h>
 
 #include "tinyexpr.h" // for te_random_seed function
 
@@ -590,6 +593,96 @@ namespace onika
 
 
 
+    // Where the memory shared by the CPU and the GPU lives: configuration.onika.gpu_memory, see onika/memory/allocator.h
+    static void
+    select_gpu_memory_mode( const onika::app::ApplicationConfiguration & configuration , [[maybe_unused]] int n_gpus )
+    {
+      using onika::memory::GpuMemoryMode;
+      using onika::memory::GenericHostAllocator;
+
+      std::string mode = configuration.onika.gpu_memory;
+      std::string reason = "gpu_memory";
+      const char* um_env = std::getenv("ONIKA_UNIFIED_MEMORY");
+      if( um_env != nullptr && std::atoi(um_env) != 0 ) { mode = "unified"; reason = "ONIKA_UNIFIED_MEMORY"; }
+      else if( configuration.onika.unified_memory )     { mode = "unified"; reason = "unified_memory"; }
+
+      if( ! mode.empty() && mode != "standard" && mode != "auto" && mode != "pool" && mode != "mirror" && mode != "unified" )
+      {
+        fatal_error() << "configuration.onika.gpu_memory: '"<<mode<<"' is not one of standard, auto, pool, mirror, unified" << std::endl;
+      }
+
+#     ifdef ONIKA_CUDA_VERSION
+      if( n_gpus <= 0 ) return;
+
+      onikaDeviceProp_t prop;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_PROPERTIES( &prop , 0 ) );
+      const std::string gpu_name = prop.name;
+
+#     ifdef ONIKA_HIP_VERSION
+      int integrated = 0;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &integrated , onikaDevAttrIntegrated , 0 ) );
+      const std::string auto_mode = integrated ? "pool" : "mirror";
+      // MI355X: runs hung with page migration, and took nodes down
+      const bool migration_unsafe = ( gpu_name.find("MI355X") != std::string::npos );
+#     else
+      int direct_access = 0;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &direct_access , cudaDevAttrDirectManagedMemAccessFromHost , 0 ) );
+      const std::string auto_mode = direct_access ? "pool" : "standard";
+      const bool migration_unsafe = false;
+#     endif
+
+      if( mode == "auto" ) { mode = auto_mode; reason = "auto, " + gpu_name; }
+      else if( mode.empty() )
+      {
+        mode = migration_unsafe ? "mirror" : "standard";
+        reason = migration_unsafe ? ( "default, " + gpu_name ) : "default";
+      }
+
+      if( mode == "unified" )
+      {
+        for(int d=0;d<n_gpus;d++)
+        {
+          int apu = 0, pageable = 0;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &apu , onikaDevAttrIntegrated , d ) );
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &pageable , onikaDevAttrPageableMemoryAccess , d ) );
+          if( ! apu )
+          {
+            fatal_error() << "gpu_memory: unified ("<<reason<<") needs a GPU that shares the memory of the CPU (APU), GPU "<<d<<" ("<<gpu_name
+                          << ") does not: use gpu_memory: auto" << std::endl;
+          }
+          if( ! pageable )
+          {
+            fatal_error() << "gpu_memory: unified ("<<reason<<") needs page faults on the GPU. Add this line before the run:\n  export HSA_XNACK=1" << std::endl;
+          }
+        }
+      }
+#     ifndef ONIKA_HIP_VERSION
+      if( mode == "mirror" )
+      {
+        fatal_error() << "gpu_memory: mirror exists for AMD GPUs only, not for "<<gpu_name<<": use gpu_memory: auto" << std::endl;
+      }
+#     endif
+
+      GenericHostAllocator::set_gpu_memory_mode( mode == "unified" ? GpuMemoryMode::UNIFIED : mode == "mirror" ? GpuMemoryMode::MIRROR
+                                               : mode == "pool" ? GpuMemoryMode::POOL : GpuMemoryMode::STANDARD );
+      const std::string env = GenericHostAllocator::gpu_memory_env_override();
+      const std::string used = GenericHostAllocator::gpu_memory_mode_name();
+      lout << "GPU memory: " << used << " (" << ( env.empty() ? reason : env ) << ")" << std::endl;
+
+#     ifdef ONIKA_HIP_VERSION
+      if( used == "standard" && migration_unsafe )
+      {
+        lerr << "Warning: GPU memory 'standard' can hang on "<<gpu_name<<", gpu_memory: mirror is recommended" << std::endl;
+      }
+      const char* xnack = std::getenv("HSA_XNACK");
+      if( used == "standard" && ! integrated && ( xnack == nullptr || std::atoi(xnack) == 0 ) )
+      {
+        lout << "  without HSA_XNACK=1, 'standard' leaves the shared arrays in CPU memory: slower on this GPU" << std::endl;
+      }
+#     endif
+#     endif
+    }
+
     int
     initialize_gpu( const onika::app::ApplicationConfiguration & configuration )
     {
@@ -611,33 +704,16 @@ namespace onika
       if( n_gpus == 0 ) { onika::cuda::CudaContext::set_global_gpu_enable( false ); }
       onika::memory::GenericHostAllocator::set_cuda_enabled( n_gpus > 0 );
 
-      // unified memory (APU): GPU-addressable allocations from posix_memalign instead of managed allocations
-      const char* um_env = std::getenv("ONIKA_UNIFIED_MEMORY");
-      const bool unified_memory = configuration.onika.unified_memory || ( um_env != nullptr && std::atoi(um_env) != 0 );
-      if( unified_memory && n_gpus > 0 )
-      {
-#       ifdef ONIKA_CUDA_VERSION
-        for(int d=0;d<n_gpus;d++)
-        {
-          int integrated = 0, pageable = 0;
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &integrated , onikaDevAttrIntegrated , d ) );
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &pageable , onikaDevAttrPageableMemoryAccess , d ) );
-          if( ! integrated || ! pageable )
-          {
-            fatal_error() << "unified_memory requested (configuration.onika.unified_memory or ONIKA_UNIFIED_MEMORY) but GPU "<<d
-                          << " is " << (integrated?"":"not an integrated (APU) GPU") << ((!integrated && !pageable)?" and ":"")
-                          << (pageable?"":"cannot access pageable host memory (HSA_XNACK=1 needed on AMD)")
-                          << ": remove the option on this machine" << std::endl;
-          }
-        }
-#       endif
-        onika::memory::GenericHostAllocator::set_unified_memory( true );
-        lout << "GPU unified memory: GPU-addressable allocations use host memory (posix_memalign)" << std::endl;
-      }
+      select_gpu_memory_mode( configuration , n_gpus );
 
       onika::parallel::ParallelExecutionContext::s_gpu_sm_mult    = configuration.onika.gpu_sm_mult;
       onika::parallel::ParallelExecutionContext::s_gpu_sm_add     = configuration.onika.gpu_sm_add;
       onika::parallel::ParallelExecutionContext::s_gpu_block_size = configuration.onika.gpu_block_size;
+      if( configuration.onika.gpu_max_launch_threads > 0 )
+      {
+        onika::parallel::ParallelExecutionContext::s_gpu_max_launch_threads =
+          std::min( size_t(configuration.onika.gpu_max_launch_threads) , onika::parallel::ParallelExecutionContext::GPU_MAX_LAUNCH_THREADS );
+      }
       if( ! configuration.onika.gpu_block_dims.empty() )
       {
         const size_t sz = configuration.onika.gpu_block_dims.size();
@@ -668,18 +744,36 @@ namespace onika
         configuration.plugin_db = "plugins.db";
       }
 
+      // only the first process checks, reads and writes the plugin DB: thousands of file accesses if all of them do
+      int mpi_init = 0 , rank = 0 , nprocs = 1;
+      MPI_Initialized( &mpi_init );
+      if( mpi_init ) { MPI_Comm_rank( MPI_COMM_WORLD , &rank ); MPI_Comm_size( MPI_COMM_WORLD , &nprocs ); }
+
+      // needed by all processes: also associates plugin files with their namespace
+      const auto available_plugin_files = plugin_files_from_search_directories(plugin_search_dirs());
+
       // configure plugin DB generation if requested (or the data base cannot be found)
-      if( std::filesystem::status(configuration.plugin_db).type() == std::filesystem::file_type::not_found )
+      std::string db_text;
+      if( rank != 0 )
+      {
+        // decided by the first process
+      }
+      else if( std::filesystem::status(configuration.plugin_db).type() == std::filesystem::file_type::not_found )
       {
         configuration.generate_plugins_db = true;
       }
       else
       {
         if( ! quiet_plugin_register() ) lout << "* check plugin DB against search path ..." << std::endl;
-        onika::read_plugin_db( configuration.plugin_db );
+        {
+          std::ifstream fin( configuration.plugin_db );
+          std::ostringstream oss;
+          if( fin ) oss << fin.rdbuf();
+          db_text = oss.str();
+        }
+        onika::set_plugin_db_content( db_text );
         auto db_time = std::filesystem::last_write_time(configuration.plugin_db);
         const auto& plugin_files_scanned = get_plugin_db_files();
-        auto available_plugin_files = plugin_files_from_search_directories(plugin_search_dirs());
         for(const auto& pf:available_plugin_files)
         {
           if( plugin_files_scanned.find(pf) == plugin_files_scanned.end() )
@@ -698,6 +792,18 @@ namespace onika
         }
       }
 
+      if( nprocs > 1 )
+      {
+        // -1: generate, else size of the DB content
+        long long db_size = configuration.generate_plugins_db ? -1 : static_cast<long long>( db_text.size() );
+        MPI_Bcast( &db_size , 1 , MPI_LONG_LONG , 0 , MPI_COMM_WORLD );
+        configuration.generate_plugins_db = ( db_size < 0 );
+        if( db_size > 0 )
+        {
+          db_text.resize( db_size );
+          MPI_Bcast( db_text.data() , static_cast<int>(db_size) , MPI_CHAR , 0 , MPI_COMM_WORLD );
+        }
+      }
 
       if( ! quiet_plugin_register() )
       {
@@ -711,13 +817,17 @@ namespace onika
       if( configuration.generate_plugins_db )
       {
         if( ! quiet_plugin_register() ) lout << "* scan for plugins ..." << std::endl;
-        onika::generate_plugin_db( configuration.plugin_db );
-        onika::load_plugins();
+        onika::generate_plugin_db( rank == 0 ? configuration.plugin_db : std::string() );
+        onika::load_plugins( available_plugin_files );
+        if( ! onika::write_plugin_db() )
+        {
+          lerr << "Warning: could not write plugin DB '"<<configuration.plugin_db<<"', plugins will be scanned again at next start" << std::endl;
+        }
       }
       else
       {
         if( ! quiet_plugin_register() ) lout << "* read plugins DB ..." << std::endl;
-        onika::read_plugin_db( configuration.plugin_db );
+        onika::set_plugin_db_content( db_text );
       }
 
       if( ! quiet_plugin_register() ) lout << "=================================" << std::endl << std::endl;

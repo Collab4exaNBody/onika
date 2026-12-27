@@ -24,7 +24,10 @@ under the License.
 #include <vector>
 #include <filesystem>
 #include <regex>
+#include <sstream>
+#include <system_error>
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <onika/plugin.h>
 #include <onika/log.h>
@@ -60,8 +63,12 @@ namespace onika
   // name of plugin currently beeing loaded and installed
   static std::string g_loading_plugin;
   
-  // name of database file containing all known plugins information
+  // name of database file to generate, empty if items are not recorded
   static std::string g_plugin_db_filename;
+  
+  // lines of the database file beeing generated: in registration order, and as a set to skip duplicates
+  static std::vector<std::string> g_plugin_db_lines;
+  static std::set<std::string> g_plugin_db_known_lines;
   
   // loaded plugin database
   static PluginDBMap g_plugin_db;
@@ -131,26 +138,57 @@ namespace onika
   void generate_plugin_db( const std::string& filename )
   {
     g_plugin_db_filename = filename;
-    //std::cout << "empty "<<g_plugin_db_filename<<std::endl;
-    std::ofstream fout(g_plugin_db_filename); // zero file
+    g_plugin_db_lines.clear();
+    g_plugin_db_known_lines.clear();
+    // forget the outdated content, all plugins are about to be loaded
+    g_plugin_db_files.clear();
+    g_plugin_db.clear();
+  }
+
+  bool write_plugin_db()
+  {
+    if( g_plugin_db_filename.empty() ) return true;
+    std::error_code ec;
+    std::filesystem::path target = g_plugin_db_filename;
+    if( std::filesystem::is_symlink(target,ec) ) target = std::filesystem::weakly_canonical(target,ec); // keep the link, replace the file
+    if( target.empty() ) target = g_plugin_db_filename;
+    const std::string tmp = target.string() + ".tmp" + std::to_string( ::getpid() );
+    std::string text;
+    for(const auto& l : g_plugin_db_lines) { text += l; text += '\n'; }
+    std::ofstream fout( tmp );
+    fout << text;
+    fout.close();
+    bool ok = ! fout.fail();
+    if( ok ) { std::filesystem::rename( tmp , target , ec ); ok = ! ec; }
+    if( ! ok ) std::filesystem::remove( tmp , ec );
+    g_plugin_db_filename.clear();
+    g_plugin_db_lines.clear();
+    g_plugin_db_known_lines.clear();
+    return ok;
   }
 
   void plugin_db_register( const std::string& itemCategory, const std::string& itemName )
   {
     if( !g_plugin_db_filename.empty() && !g_loading_plugin.empty() )
     {
-      // std::cout << "plugin append : "<< g_loading_plugin << " " << itemCategory << " " << itemName << std::endl;
-      std::ofstream fout(g_plugin_db_filename, std::ios::app);
-      fout << g_loading_plugin << " " << itemCategory << " " << itemName << std::endl;
+      const std::string line = g_loading_plugin + " " + itemCategory + " " + itemName;
+      if( g_plugin_db_known_lines.insert( line ).second ) g_plugin_db_lines.push_back( line );
     }
   }
 
   void read_plugin_db( const std::string& filename )
   {
-//    std::cout<< "read plugin.db @ "<<filename<<std::endl;
+    std::ifstream fin(filename);
+    std::ostringstream oss;
+    if( fin ) oss << fin.rdbuf();
+    set_plugin_db_content( oss.str() );
+  }
+
+  void set_plugin_db_content( const std::string& text )
+  {
     g_plugin_db_files.clear();
     g_plugin_db.clear();
-    std::ifstream fin(filename);
+    std::istringstream fin( text );
     while( fin )
     {
       std::string p, c, i;

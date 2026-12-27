@@ -616,7 +616,7 @@ namespace onika { namespace scg
     assert( ! compiled() );
     assert( in_slot_idx(name) == -1 );
     assert( in_slot_idx(s) == -1 );
-    assert( m_in_slot_count < MAX_SLOT_COUNT );
+    if( size_t(m_in_slot_count) >= MAX_SLOT_COUNT ) fatal_error() << pathname() << " : more than " << MAX_SLOT_COUNT << " input slots, increase OperatorNode::MAX_SLOT_COUNT" << std::endl;
     m_in_slot_storage[ m_in_slot_count ++ ] = { name , s };
     m_slots.insert(s);
   }
@@ -626,7 +626,7 @@ namespace onika { namespace scg
     assert( ! compiled() );
     assert( out_slot_idx(name) == -1 );      
     assert( out_slot_idx(s) == -1 );
-    assert( m_out_slot_count < MAX_SLOT_COUNT );
+    if( size_t(m_out_slot_count) >= MAX_SLOT_COUNT ) fatal_error() << pathname() << " : more than " << MAX_SLOT_COUNT << " output slots, increase OperatorNode::MAX_SLOT_COUNT" << std::endl;
     m_out_slot_storage[ m_out_slot_count ++ ] = { name , s };
     m_slots.insert(s);
   }

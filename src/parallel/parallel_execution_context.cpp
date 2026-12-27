@@ -35,6 +35,7 @@ namespace onika
     int ParallelExecutionContext::s_gpu_sm_add = -1;  // if -1, s_parallel_task_core_add is used instead
     int ParallelExecutionContext::s_gpu_block_size = 128;
     onikaDim3_t ParallelExecutionContext::s_gpu_block_dims = { 8 , 8 , 4 };
+    size_t ParallelExecutionContext::s_gpu_max_launch_threads = ParallelExecutionContext::GPU_MAX_LAUNCH_THREADS;
 
     void ParallelExecutionContext::reset()
     {

@@ -256,7 +256,8 @@ else()
     set(ONIKA_GPU_LIBRARIES cudart)
 
     # CUDA specific compile options
-    set(ONIKA_CUDA_COMPILE_FLAGS "--Werror;cross-execution-space-call;--extended-lambda" CACHE STRING "Cuda extra flags")
+    # --expt-relaxed-constexpr: kernels with a list of elements use std::span, whose operator[] is a constexpr host function
+    set(ONIKA_CUDA_COMPILE_FLAGS "--Werror;cross-execution-space-call;--extended-lambda;--expt-relaxed-constexpr" CACHE STRING "Cuda extra flags")
     message(STATUS "Onika uses CUDA v${CMAKE_CUDA_COMPILER_VERSION} , arch=${CMAKE_CUDA_ARCHITECTURES} , root=${CUDA_SDK_ROOT_DIR}")
 
     file(APPEND ${ONIKA_CMAKE_PACKAGE} "set(CUDA_SDK_ROOT_DIR ${CUDA_SDK_ROOT_DIR})\n")
@@ -685,6 +686,9 @@ if(ONIKA_ENABLE_TESTS)
   onika_add_test(slot_free_resource ${CMAKE_CURRENT_BINARY_DIR}/slot_free_resource)
   set_tests_properties(onika_test_slot_free_resource PROPERTIES ENVIRONMENT
     "ONIKA_CONFIG_PATH=${PROJECT_SOURCE_DIR}/data/config;ONIKA_PLUGIN_PATH=${PROJECT_BINARY_DIR}/plugins")
+
+  # 1D, 2D and 3D GPU launches; 1D kernels with more threads than a launch can hold (2^32-1) are split in several launches
+  onika_add_test(gpu_launch_split ${CMAKE_CURRENT_BINARY_DIR}/gpu_launch_split)
 
   option(SOATL_ENABLE_BENCHMARKS "SOATL benchmarks" ON)
   if(SOATL_ENABLE_BENCHMARKS)

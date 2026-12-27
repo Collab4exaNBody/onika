@@ -251,6 +251,7 @@ namespace onika { namespace scg
 
     // access GPUExecution context for this operator
     void set_gpu_enabled(bool en);
+    inline bool gpu_enabled() const { return m_gpu_execution_allowed; }
     // Warning! : this methods has a wrong name, for backward compatibility purposes
 
     void set_gpu_profile_start_stop(bool onOff);
@@ -306,7 +307,7 @@ namespace onika { namespace scg
     static void task_start_callback( const onika::omp::OpenMPToolTaskTiming& evt );
     static void task_stop_callback( const onika::omp::OpenMPToolTaskTiming& evt );
   
-    static constexpr size_t MAX_SLOT_COUNT = 128;
+    static constexpr size_t MAX_SLOT_COUNT = 512; // a time loop exposes the unconnected slots of all its operators, 128 was not enough
   
     // operator unique id
     size_t m_hash = 0;
