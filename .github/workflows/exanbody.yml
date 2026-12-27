@@ -1,0 +1,90 @@
+name: exaNBody
+
+# Compiles exaNBody main with the onika of the pull request (CPU, CUDA, HIP), so that a change of onika that breaks
+# exaNBody is seen before it is merged. Compilation only: the tests of exaNBody run in its own workflows.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# a new push to a pull request cancels the run still going on its previous commit (runs on main are never cancelled)
+concurrency:
+  group: exanbody-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    name: exaNBody main (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # images of the CUDA and HIP workflows of exaNBody. No GPU is needed to compile
+          - { backend: CPU,  image: "ubuntu:24.04" }
+          - { backend: CUDA, image: "nvidia/cuda:13.3.0-devel-ubuntu24.04" }
+          - { backend: HIP,  image: "rocm/dev-ubuntu-24.04:7.2.4" }
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - name: Install build dependencies
+      run: |
+        apt-get update
+        apt-get install -y git cmake make gcc-13 g++-13 libyaml-cpp-dev mpich zlib1g-dev python3 python3-dev
+        update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+        update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+        cmake --version
+
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        path: onika
+
+    - name: Get exaNBody main
+      run: |
+        git clone --depth 1 --branch main https://github.com/Collab4exaNBody/exaNBody.git
+        git -C exaNBody log -1 --oneline
+
+    # HIP: clang must use the libstdc++ of g++, see cmake_hip.yml. The flags are needed by both projects
+    - name: Options of ${{ matrix.backend }}
+      run: |
+        case "${{ matrix.backend }}" in
+          CPU)  ONIKA="-DONIKA_BUILD_CUDA=OFF" ; XNB="" ;;
+          CUDA) ONIKA="-DONIKA_BUILD_CUDA=ON -DCMAKE_CUDA_COMPILER=$(command -v nvcc) -DCMAKE_CUDA_ARCHITECTURES=80" ; XNB="" ;;
+          HIP)  XNB="-DCMAKE_HIP_FLAGS=--gcc-install-dir=$(dirname "$(g++ -print-libgcc-file-name)")"
+                ONIKA="-DONIKA_BUILD_CUDA=ON -DONIKA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx90a -DONIKA_HAS_GPU_ATOMIC_MIN_MAX_DOUBLE=ON $XNB" ;;
+        esac
+        echo "ONIKA_OPTIONS=$ONIKA" >> "$GITHUB_ENV"
+        echo "XNB_OPTIONS=$XNB" >> "$GITHUB_ENV"
+
+    - name: Build onika (this pull request)
+      run: |
+        cmake -S onika -B build-onika -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_INSTALL_PREFIX=$PWD/install-onika $ONIKA_OPTIONS
+        cmake --build build-onika --target install -j 4
+
+    - name: Build exaNBody main
+      run: |
+        cmake -S exaNBody -B build-exanbody -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_INSTALL_PREFIX=$PWD/install-exanbody \
+              -Donika_DIR=$PWD/install-onika $XNB_OPTIONS \
+              -DEXANB_BUILD_CONTRIB_MD=ON -DEXANB_BUILD_CONTRIB_PI=ON -DEXANB_BUILD_MICROSTAMP=ON -DEXANB_BUILD_MICROCOSMOS=ON \
+              -DSNAP_CPU_USE_LOCKS=ON -DSNAP_FP32_MATH=OFF
+        cmake --build build-exanbody --target install -j 4
+
+    # CMake drops the .cu files without any error when their language is not enabled
+    - name: Check that the GPU kernels were compiled
+      if: matrix.backend != 'CPU'
+      run: |
+        for src in update_ghosts update_force_from_ghost particle_displ_over snap_force_generic gravitational_force; do
+          find build-exanbody -name "${src}.cu.o" | grep -q . || { echo "::error::${src}.cu was not compiled"; exit 1; }
+        done
