@@ -17,6 +17,7 @@ specific language governing permissions and limitations
 under the License.
 */
 #include <cstdlib>
+#include <cstdint>
 #include <iostream>
 #include <string>
 
@@ -45,6 +46,12 @@ under the License.
 #include <csignal>
 #include <sys/mman.h>
 #include <thread>
+#elif defined(ONIKA_CUDA_VERSION)
+#include <mutex>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <atomic>
 #endif
 
 namespace onika
@@ -903,6 +910,197 @@ namespace onika
 
     // ---------------- device mirror ----------------
 
+#   if defined(ONIKA_CUDA_VERSION) && ! defined(ONIKA_HIP_VERSION)
+    /*
+      Placement of managed (cudaMallocManaged) memory on CUDA devices, chosen by GenericHostAllocator::set_gpu_memory_mode
+      (STANDARD : migration, POOL : device or pool). ONIKA_CUDA_MANAGED_PLACEMENT has priority over it, one of :
+
+      device : managed blocks are carved out of a few large managed arenas whose preferred location is the GPU, and
+        recycled through per size free lists. POOL means device on GPUs whose memory is directly accessed by the host
+        (GH200 : cudaDevAttrDirectManagedMemAccessFromHost) : nothing migrates, the host reads and writes GPU memory
+        in place. One cudaMallocManaged per grid cell costs about 50 us each time a cell is resized, and its pages have
+        to migrate again.
+      pool : same arenas, without preferred location (pages migrate on demand). What POOL means on all other GPUs.
+      migration (default) : one cudaMallocManaged per block.
+
+      ONIKA_CUDA_MANAGED_ARENA_MB (default 256) and ONIKA_CUDA_MANAGED_POOL_MAX_KB (default 4096, largest pooled block)
+      tune the pool. Larger blocks get their own cudaMallocManaged, with the same preferred location.
+
+      The pool starts when init_cuda selects the GPU of the process (set_managed_memory_device) : the current device is
+      a per thread setting of CUDA, and blocks are also allocated by OpenMP threads, which never set it. Blocks
+      allocated before are plain cudaMallocManaged blocks. A block is released according to its address.
+    */
+    namespace
+    {
+      struct CudaManagedPool
+      {
+        static inline constexpr size_t PAGE = 4096;
+        static inline constexpr size_t UNIT = 256;                   // block size and alignment granularity
+        static inline constexpr size_t MAX_ALIGN = 4096;
+
+        struct Arena { uint8_t* base = nullptr; size_t capacity = 0; size_t used = 0; size_t n_live = 0; };
+
+        std::mutex m_mutex;
+        std::vector<Arena> m_arenas;                                 // sorted by base address
+        uint8_t* m_current = nullptr;                                // base of the arena new blocks are carved from
+        std::unordered_map< size_t , std::vector<uint8_t*> > m_free; // released blocks, by block size
+        size_t m_arena_size = 0;
+        size_t m_pool_max = 0;
+        int m_device = -1;                                           // preferred location, none if negative
+        std::atomic<bool> m_enabled { false };
+
+        static inline size_t env_size(const char* name, size_t dflt)
+        {
+          const char* e = std::getenv(name);
+          if( e == nullptr || e[0] == '\0' ) return dflt;
+          char* endp = nullptr;
+          const unsigned long long v = std::strtoull( e , &endp , 10 );
+          return ( endp == e || v == 0 ) ? dflt : static_cast<size_t>(v);
+        }
+
+        inline void start(int device)
+        {
+          int direct_access = 0;
+          ONIKA_CU_CHECK_ERRORS( cudaDeviceGetAttribute( & direct_access , cudaDevAttrDirectManagedMemAccessFromHost , device ) );
+          const char* e = std::getenv("ONIKA_CUDA_MANAGED_PLACEMENT");
+          const std::string placement = ( e != nullptr && e[0] != '\0' ) ? e
+                                      : ( GenericHostAllocator::s_gpu_memory_mode != GpuMemoryMode::POOL ? "migration" : ( direct_access ? "device" : "pool" ) );
+          if( placement != "device" && placement != "pool" && placement != "migration" )
+          {
+            std::cerr << "ONIKA_CUDA_MANAGED_PLACEMENT=" << placement << " is not one of device, pool, migration" << std::endl;
+            std::abort();
+          }
+          std::lock_guard<std::mutex> lock(m_mutex);
+          m_arena_size = ( std::max( env_size("ONIKA_CUDA_MANAGED_ARENA_MB",256) , size_t(1) ) << 20 );
+          m_pool_max = std::min( env_size("ONIKA_CUDA_MANAGED_POOL_MAX_KB",4096) << 10 , m_arena_size / 4 );
+          m_device = ( placement == "device" ) ? device : -1;
+          m_enabled.store( placement != "migration" );
+        }
+
+        // block size served for a request of n bytes : whole units, 8 sizes per power of two above 8 units
+        static inline size_t block_size(size_t n)
+        {
+          size_t step = UNIT;
+          if( n > 8 * UNIT )
+          {
+            const int b = 63 - __builtin_clzll( static_cast<unsigned long long>( n - 1 ) ); // 2^b < n <= 2^(b+1)
+            step = size_t(1) << ( b - 3 );
+          }
+          return ( ( std::max( n , size_t(1) ) + step - 1 ) / step ) * step;
+        }
+
+        static inline bool is_aligned(const uint8_t* p, size_t a) { return ( reinterpret_cast<uintptr_t>(p) % a ) == 0; }
+
+        // arena that holds p, m_arenas.end() if none. mutex held.
+        inline std::vector<Arena>::iterator find_arena(const uint8_t* p)
+        {
+          auto it = std::upper_bound( m_arenas.begin() , m_arenas.end() , p , [](const uint8_t* x, const Arena& ar)->bool { return x < ar.base; } );
+          if( it == m_arenas.begin() ) return m_arenas.end();
+          -- it;
+          return ( p < it->base + it->capacity ) ? it : m_arenas.end();
+        }
+
+        inline uint8_t* malloc_managed(size_t n) const
+        {
+          void* ptr = nullptr;
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &ptr, n ) );
+          if( ptr != nullptr && m_device >= 0 )
+          {
+#           if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+            cudaMemLocation loc {}; loc.type = cudaMemLocationTypeDevice; loc.id = m_device;
+            ONIKA_CU_CHECK_ERRORS( cudaMemAdvise( ptr , n , cudaMemAdviseSetPreferredLocation , loc ) );
+#           else
+            ONIKA_CU_CHECK_ERRORS( cudaMemAdvise( ptr , n , cudaMemAdviseSetPreferredLocation , m_device ) );
+#           endif
+          }
+          return reinterpret_cast<uint8_t*>(ptr);
+        }
+
+        // n : requested bytes, trailer included
+        inline void* allocate(size_t n, size_t a)
+        {
+          a = std::max( a , size_t(1) );
+          const size_t bsize = block_size(n);
+          if( ! m_enabled.load() || a > MAX_ALIGN || bsize > m_pool_max ) return malloc_managed(n);
+
+          std::lock_guard<std::mutex> lock(m_mutex);
+          auto & fl = m_free[bsize];
+          // blocks are aligned on a unit at least, a block released by a request with a smaller alignment may not fit
+          for(size_t i=fl.size() , tries=0 ; i>0 && tries<8 ; i-- , tries++)
+          {
+            uint8_t* ptr = fl[i-1];
+            if( ! is_aligned(ptr,a) ) continue;
+            fl[i-1] = fl.back();
+            fl.pop_back();
+            ++ find_arena(ptr)->n_live;
+            return ptr;
+          }
+
+          if( m_current != nullptr )
+          {
+            Arena & ar = * find_arena(m_current);
+            const size_t al = std::max( a , UNIT );
+            const size_t off = ( ( ar.used + al - 1 ) / al ) * al;
+            if( off + bsize <= ar.capacity )
+            {
+              ar.used = off + bsize;
+              ++ ar.n_live;
+              return ar.base + off;
+            }
+          }
+
+          uint8_t* base = malloc_managed( m_arena_size );
+          if( base == nullptr ) return nullptr;
+          if( ! is_aligned(base,PAGE) )
+          {
+            std::cerr << "cudaMallocManaged returned an arena that is not aligned on a page boundary" << std::endl;
+            std::abort();
+          }
+          const Arena ar { base , m_arena_size , bsize , 1 };
+          m_arenas.insert( std::upper_bound( m_arenas.begin() , m_arenas.end() , ar , [](const Arena& x, const Arena& y)->bool { return x.base < y.base; } ) , ar );
+          m_current = base;
+          return base;
+        }
+
+        // n : requested bytes, trailer included
+        inline void deallocate(void* vptr, size_t n)
+        {
+          uint8_t* to_free = reinterpret_cast<uint8_t*>(vptr);
+          {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = find_arena(to_free);
+            if( it != m_arenas.end() )
+            {
+              m_free[ block_size(n) ].push_back( to_free );
+              if( -- it->n_live > 0 || it->base == m_current ) return;
+              // no live block left : gives the memory back (rank 0 reads the whole system before it is distributed)
+              const uint8_t* b = it->base; const uint8_t* e = it->base + it->capacity;
+              for(auto & fl : m_free)
+              {
+                auto & v = fl.second;
+                v.erase( std::remove_if( v.begin() , v.end() , [b,e](const uint8_t* p)->bool { return p >= b && p < e; } ) , v.end() );
+              }
+              to_free = it->base;
+              m_arenas.erase( it );
+            }
+          }
+          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(to_free) );
+        }
+      };
+
+      inline CudaManagedPool & cuda_managed_pool()
+      {
+        // never destroyed : blocks may be released by static destructors, after the device has been finalized
+        static CudaManagedPool * s_pool = new CudaManagedPool();
+        return *s_pool;
+      }
+    }
+
+    void GenericHostAllocator::set_managed_memory_device(int device) { cuda_managed_pool().start( device ); }
+#   else
+    void GenericHostAllocator::set_managed_memory_device(int) {}
+#   endif
+
     std::atomic<int> DeviceMirror::s_state { DeviceMirror::HOST_NEWER };
 
 #   ifdef ONIKA_HIP_VERSION
@@ -1101,6 +1299,8 @@ namespace onika
     {
 #     if defined(ONIKA_HIP_VERSION)
       const auto names = { "ONIKA_HIP_MANAGED_PLACEMENT" , "ONIKA_HIP_MANAGED_MIGRATION" , "ONIKA_HIP_DEVICE_MIRROR" };
+#     elif defined(ONIKA_CUDA_VERSION)
+      const auto names = { "ONIKA_CUDA_MANAGED_PLACEMENT" };
 #     else
       const std::initializer_list<const char*> names = {};
 #     endif
@@ -1124,9 +1324,11 @@ namespace onika
         case HipManagedPlacement::HOST : return "host";
         default : return "standard";
       }
-#     else
-      return "standard";
+#     elif defined(ONIKA_CUDA_VERSION)
+      const char* e = std::getenv("ONIKA_CUDA_MANAGED_PLACEMENT");
+      if( e != nullptr && e[0] != '\0' ) return ( std::string(e) == "migration" ) ? "standard" : "pool";
 #     endif
+      return ( s_gpu_memory_mode == GpuMemoryMode::STANDARD ) ? "standard" : "pool";
     }
 
     bool GenericHostAllocator::s_enable_debug_log = false;
@@ -1236,7 +1438,7 @@ namespace onika
           if( hip_managed_placement() == HipManagedPlacement::POOL ) { hip_managed_pool().deallocate( info.alloc_base , s + add_info_size ); }
           else { ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(info.alloc_base) ); }
 #         elif defined(ONIKA_CUDA_VERSION)
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_FREE(info.alloc_base) );
+          cuda_managed_pool().deallocate( info.alloc_base , s + add_info_size );
 #         else
           std::cerr << "Free memory with type CUDA_HOST but cuda is not available" << std::endl;
           std::abort();
@@ -1293,7 +1495,7 @@ namespace onika
             hip_managed_advise( ptr , s + add_info_size , placement == HipManagedPlacement::HOST );
           }
 #         else
-          ONIKA_CU_CHECK_ERRORS( ONIKA_CU_MALLOC_MANAGED( &ptr, s + add_info_size ) );
+          ptr = cuda_managed_pool().allocate( s + add_info_size , a );
 #         endif
           auto pa = reinterpret_cast<uint8_t*>(ptr) - (uint8_t*)nullptr;
           if( ( pa % a ) != 0 )

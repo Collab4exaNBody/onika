@@ -625,7 +625,9 @@ namespace onika
       // MI355X: runs hung with page migration, and took nodes down
       const bool migration_unsafe = ( gpu_name.find("MI355X") != std::string::npos );
 #     else
-      const std::string auto_mode = "standard";
+      int direct_access = 0;
+      ONIKA_CU_CHECK_ERRORS( ONIKA_CU_GET_DEVICE_ATTRIBUTE( &direct_access , cudaDevAttrDirectManagedMemAccessFromHost , 0 ) );
+      const std::string auto_mode = direct_access ? "pool" : "standard";
       const bool migration_unsafe = false;
 #     endif
 
@@ -655,9 +657,9 @@ namespace onika
         }
       }
 #     ifndef ONIKA_HIP_VERSION
-      if( mode == "pool" || mode == "mirror" )
+      if( mode == "mirror" )
       {
-        fatal_error() << "gpu_memory: "<<mode<<" exists for AMD GPUs only, not for "<<gpu_name<<": use gpu_memory: auto" << std::endl;
+        fatal_error() << "gpu_memory: mirror exists for AMD GPUs only, not for "<<gpu_name<<": use gpu_memory: auto" << std::endl;
       }
 #     endif
 

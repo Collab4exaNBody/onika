@@ -122,6 +122,7 @@ namespace onika { namespace scg_builtin
         if( ndev > 0 )
         {
           ONIKA_CU_CHECK_ERRORS( ONIKA_CU_SET_DEVICE( cuda_ctx->m_devices[0].device_id ) );
+          onika::memory::GenericHostAllocator::set_managed_memory_device( cuda_ctx->m_devices[0].device_id );
 
           if( smem_bksize.has_value() )
           {

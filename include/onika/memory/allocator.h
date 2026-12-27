@@ -45,7 +45,7 @@ namespace onika
     /*
       Where the memory shared by the CPU and the GPU lives (configuration.onika.gpu_memory) :
       STANDARD : one managed allocation per block, pages move between CPU and GPU on demand
-      POOL     : blocks carved out of a few large managed arenas, resident in CPU memory (HIP only)
+      POOL     : blocks carved out of a few large managed arenas. Resident in CPU memory with HIP, in GPU memory on GH200
       MIRROR   : POOL, plus a device memory copy of the particle arrays (HIP only, see onika/memory/device_mirror.h)
       UNIFIED  : ordinary CPU memory, for GPUs that share it (APU)
     */
@@ -117,13 +117,17 @@ namespace onika
       static bool unified_memory();
       static void set_unified_memory(bool yn);
 
-      // Set once, before the first GPU-addressable allocation. The environment variables ONIKA_HIP_MANAGED_PLACEMENT and
-      // ONIKA_HIP_DEVICE_MIRROR have priority over it (see src/cuda/allocator.cpp).
+      // Set once, before the first GPU-addressable allocation. The environment variables ONIKA_HIP_MANAGED_PLACEMENT,
+      // ONIKA_HIP_DEVICE_MIRROR and ONIKA_CUDA_MANAGED_PLACEMENT have priority over it (see src/cuda/allocator.cpp).
       static GpuMemoryMode s_gpu_memory_mode;
       static void set_gpu_memory_mode(GpuMemoryMode m);
       // mode really in use, and the environment variable that decided it, if any (empty otherwise)
       static std::string gpu_memory_mode_name();
       static std::string gpu_memory_env_override();
+
+      // GPU of this process, set once by init_cuda : starts the pool of managed memory blocks of CUDA devices, if it is
+      // enabled (GpuMemoryMode::POOL or ONIKA_CUDA_MANAGED_PLACEMENT). No effect with HIP or without GPU.
+      static void set_managed_memory_device(int device);
 
 #ifdef ONIKA_CUDA_VERSION
       static bool s_enable_cuda;
