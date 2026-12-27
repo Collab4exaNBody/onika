@@ -43,7 +43,19 @@ template<class... AnyArgs> static inline constexpr int _fake_cuda_api_noop(AnyAr
 #define ONIKA_CU_PROF_RANGE_POP()                      roctxRangePop()
 #define ONIKA_CU_PROF_START()                          (onikaSuccess)
 #define ONIKA_CU_PROF_STOP()                           (onikaSuccess)
-#define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             hipMemPrefetchAsync((const void*)(ptr),sz,0,st)
+// true if ptr belongs to a managed range shared by several blocks (pool placement, see src/cuda/allocator.cpp)
+namespace onika { namespace memory { bool hip_managed_range_is_shared(const void* ptr); } }
+// prefetch to the GPU selected by this process (hipSetDevice), not to GPU 0 : the processes of a node may see all of its GPUs.
+// Refused (hipErrorNotSupported) for a block of a shared range : once a part of a range has been prefetched, what the host
+// writes in the other blocks can be lost, or give a memory fault in a kernel. Callers must accept a refusal.
+static inline hipError_t onika_hip_prefetch_to_device(const void* ptr, size_t sz, hipStream_t st)
+{
+  if( onika::memory::hip_managed_range_is_shared(ptr) ) return hipErrorNotSupported;
+  int dev = 0;
+  const hipError_t err = hipGetDevice(&dev);
+  return ( err == hipSuccess ) ? hipMemPrefetchAsync(ptr,sz,dev,st) : err;
+}
+#define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             onika_hip_prefetch_to_device((const void*)(ptr),sz,st)
 #define ONIKA_CU_CREATE_STREAM_NON_BLOCKING(streamref) hipStreamCreateWithFlags( & streamref, hipStreamNonBlocking )
 #define ONIKA_CU_STREAM_ADD_CALLBACK(stream,cb,udata)  hipStreamAddCallback(stream,cb,udata,0u)
 #define ONIKA_CU_STREAM_SYNCHRONIZE(STREAM)            hipStreamSynchronize(STREAM)
@@ -115,16 +127,20 @@ static inline constexpr auto onikaDevAttrPageableMemoryAccess = hipDeviceAttribu
 #define ONIKA_CU_PROF_RANGE_PUSH(s)                    ((void)0)
 #define ONIKA_CU_PROF_RANGE_POP()                       ((void)0)
 #endif
+// prefetch to the GPU selected by this process (cudaSetDevice), not to GPU 0 : the processes of a node may see all of its GPUs.
 // Cuda 13 replaced the destination device number with a cudaMemLocation
 static inline cudaError_t onika_cuda_prefetch_to_device(const void* ptr, size_t sz, cudaStream_t st)
 {
+  int dev = 0;
+  const cudaError_t err = cudaGetDevice(&dev);
+  if( err != cudaSuccess ) return err;
 #if CUDART_VERSION >= 13000
   cudaMemLocation location = {};
   location.type = cudaMemLocationTypeDevice;
-  location.id = 0;
+  location.id = dev;
   return cudaMemPrefetchAsync(ptr,sz,location,0,st);
 #else
-  return cudaMemPrefetchAsync(ptr,sz,0,st);
+  return cudaMemPrefetchAsync(ptr,sz,dev,st);
 #endif
 }
 #define ONIKA_CU_MEM_PREFETCH(ptr,sz,d,st)             onika_cuda_prefetch_to_device((const void*)(ptr),sz,st)

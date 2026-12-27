@@ -139,6 +139,22 @@ namespace onika
 #endif
     };
 
+    /*
+      While such an object exists, managed blocks allocated by the same thread get their own managed range instead of a part
+      of an arena of the HIP pool, so that they can be prefetched to the GPU (see onika_hip_prefetch_to_device). For work
+      arrays of the GPU that rarely grow: such an allocation is slow. No effect without the HIP pool.
+    */
+    struct ManagedOwnRangeScope
+    {
+      ManagedOwnRangeScope();
+      ~ManagedOwnRangeScope();
+      ManagedOwnRangeScope(const ManagedOwnRangeScope&) = delete;
+      ManagedOwnRangeScope& operator = (const ManagedOwnRangeScope&) = delete;
+      static bool active();
+    private:
+      bool m_previous = false;
+    };
+
     // STL compatible host memory allocator.
     template <class T>
     struct CudaManagedAllocator

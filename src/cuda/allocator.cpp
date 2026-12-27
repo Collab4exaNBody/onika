@@ -58,6 +58,10 @@ namespace onika
 {
   namespace memory
   {
+    static thread_local bool tl_managed_own_range = false;
+    ManagedOwnRangeScope::ManagedOwnRangeScope() : m_previous( tl_managed_own_range ) { tl_managed_own_range = true; }
+    ManagedOwnRangeScope::~ManagedOwnRangeScope() { tl_managed_own_range = m_previous; }
+    bool ManagedOwnRangeScope::active() { return tl_managed_own_range; }
 
 #   ifdef ONIKA_HIP_VERSION
     /*
@@ -221,6 +225,12 @@ namespace onika
           return -1;
         }
 
+        inline bool in_arena(const void* ptr)
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          return find_arena(ptr) >= 0;
+        }
+
         // a block of an arena becomes live (add) or is released. mutex held.
         inline void account(Arena & ar, const void* ptr, size_t bsize, bool add)
         {
@@ -257,7 +267,7 @@ namespace onika
         {
           // the block and its trailer are written by the host
           if( m_mirror ) DeviceMirror::host_write();
-          if( a > PAGE ) return allocate_large(n);
+          if( a > PAGE || ManagedOwnRangeScope::active() ) return allocate_large(n);
           if( a == 0 ) a = 1;
           const size_t bsize = block_size(n);
           if( bsize > m_pool_max ) return allocate_large(n);
@@ -905,6 +915,13 @@ namespace onika
           }
         }
       }
+    }
+
+    // see onika_hip_prefetch_to_device. Large blocks have their own range, they may be prefetched.
+    bool hip_managed_range_is_shared(const void* ptr)
+    {
+      return hip_managed_placement() == HipManagedPlacement::POOL
+          && ( hip_managed_pool().in_arena(ptr) || hip_mirror_pool().in_arena(ptr) );
     }
 #   endif
 
