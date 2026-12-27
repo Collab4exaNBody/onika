@@ -200,17 +200,17 @@ namespace onika { namespace scg
     std::set< std::pair<std::string,OperatorSlotBase*> > named_slots() const;
 
     // read only access to slots
-    inline std::span< const std::pair<std::string,OperatorSlotBase*> > in_slots() const { return { m_in_slot_storage , static_cast<size_t>(in_slot_count()) }; }
-    inline std::span< const std::pair<std::string,OperatorSlotBase*> > out_slots() const { return { m_out_slot_storage , static_cast<size_t>(out_slot_count()) }; }
+    inline std::span< const std::pair<std::string,OperatorSlotBase*> > in_slots() const { return m_in_slot_storage; }
+    inline std::span< const std::pair<std::string,OperatorSlotBase*> > out_slots() const { return m_out_slot_storage; }
 
-    inline int in_slot_count() const { return m_in_slot_count; }
+    inline int in_slot_count() const { return m_in_slot_storage.size(); }
     int in_slot_idx(const std::string& k) const;
     int in_slot_idx(const OperatorSlotBase *s) const;
     bool in_slot_rename(const std::string& before, const std::string& after);
     inline OperatorSlotBase* in_slot(int i) const { if(i<0 || i>=in_slot_count()) return nullptr; else return m_in_slot_storage[i].second; }
     inline OperatorSlotBase* in_slot(const std::string& k) const { return in_slot(in_slot_idx(k)); }
     
-    int out_slot_count() const { return m_out_slot_count; }
+    int out_slot_count() const { return m_out_slot_storage.size(); }
     int out_slot_idx(const std::string& k) const;
     int out_slot_idx(const OperatorSlotBase *s) const;
     bool out_slot_rename(const std::string& before, const std::string& after);
@@ -306,17 +306,15 @@ namespace onika { namespace scg
     static void task_start_callback( const onika::omp::OpenMPToolTaskTiming& evt );
     static void task_stop_callback( const onika::omp::OpenMPToolTaskTiming& evt );
   
-    static constexpr size_t MAX_SLOT_COUNT = 128;
-  
     // operator unique id
     size_t m_hash = 0;
     static size_t s_global_instance_index;
 
-    // data flow slots
-    size_t m_in_slot_count = 0;
-    size_t m_out_slot_count = 0;
-    std::pair<std::string,OperatorSlotBase*> m_in_slot_storage[MAX_SLOT_COUNT];
-    std::pair<std::string,OperatorSlotBase*> m_out_slot_storage[MAX_SLOT_COUNT];
+    // data flow slots, in registration order. Storage grows as needed: a batch exposes the unresolved inputs and the
+    // outputs of all its nested operators, which may be many. MAX_SLOT_COUNT only stops a runaway registration
+    static constexpr size_t MAX_SLOT_COUNT = 100000;
+    std::vector< std::pair<std::string,OperatorSlotBase*> > m_in_slot_storage;
+    std::vector< std::pair<std::string,OperatorSlotBase*> > m_out_slot_storage;
 
     // operator hierarchy
     size_t m_depth = 0;

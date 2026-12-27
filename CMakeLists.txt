@@ -686,6 +686,11 @@ if(ONIKA_ENABLE_TESTS)
   set_tests_properties(onika_test_slot_free_resource PROPERTIES ENVIRONMENT
     "ONIKA_CONFIG_PATH=${PROJECT_SOURCE_DIR}/data/config;ONIKA_PLUGIN_PATH=${PROJECT_BINARY_DIR}/plugins")
 
+  # operators and batches with more than 128 input / output slots
+  onika_add_test(many_slots ${CMAKE_CURRENT_BINARY_DIR}/many_slots)
+  set_tests_properties(onika_test_many_slots PROPERTIES ENVIRONMENT
+    "ONIKA_CONFIG_PATH=${PROJECT_SOURCE_DIR}/data/config;ONIKA_PLUGIN_PATH=${PROJECT_BINARY_DIR}/plugins")
+
   option(SOATL_ENABLE_BENCHMARKS "SOATL benchmarks" ON)
   if(SOATL_ENABLE_BENCHMARKS)
     set(SOATL_BENCHMARKS_SIZE 10000000 CACHE STRING "SOATL benchmarks number of elements")
